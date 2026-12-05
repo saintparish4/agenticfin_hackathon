@@ -168,10 +168,13 @@ def test_an_approval_is_legal_again_once_the_agent_is_unfrozen():
 def test_the_dashboard_renders_a_converted_run_with_both_matrices_and_the_held_payments_story(tmp_path, monkeypatch):
     write(tmp_path, convert(run_rows(), True, new_state())[0])
     monkeypatch.setenv("OBS_RUNS_DIR", str(tmp_path))
-    at = AppTest.from_file("../../dashboard.py", default_timeout=30).run()
+    at = AppTest.from_file("../../dashboard.py", default_timeout=30)
+    at.query_params["page"] = "risk"
+    at.run()
     assert not at.exception and not at.error
-    assert [s.value for s in at.subheader][:2] == ["Confusion matrix (agents)", "Confusion matrix (payments)"]
-    at.selectbox(key="group").select("Flagged cycles").run()
+    heads = [s.value for s in at.subheader]
+    assert "Confusion matrix (agents)" in heads and "Confusion matrix (payments)" in heads
+    at.selectbox(key="risk_group").select("Flagged cycles").run()
     text = " ".join(m.value for m in at.markdown)
     assert "Rule that fired: `AML-001`" in text and "Flagged cycle" in text and "Dispute outcome" in text
 
@@ -307,15 +310,17 @@ def test_the_picker_lists_every_dispute_under_its_own_id_and_opens_only_its_own_
 def test_the_dashboard_scores_disputes_and_shows_the_exchange_behind_the_one_that_is_picked(tmp_path, monkeypatch):
     write(tmp_path, convert(dispute_rows(), True, new_state())[0])
     monkeypatch.setenv("OBS_RUNS_DIR", str(tmp_path))
-    at = AppTest.from_file("../../dashboard.py", default_timeout=30).run()
+    at = AppTest.from_file("../../dashboard.py", default_timeout=30)
+    at.query_params["page"] = "disputes"
+    at.run()
     assert not at.exception and not at.error
-    assert [s.value for s in at.subheader][2:4] == ["Confusion matrix (disputes)", "Dispute outcomes"]
-    at.selectbox(key="group").select("Disputes").run()
-    at.selectbox(key="pick").select("D-1  (refund_payment, retried)").run()
+    assert "Confusion matrix (disputes)" in [s.value for s in at.subheader]
+    assert "dispute_agent, dispute_stub" in " ".join(c.value for c in at.caption)  # who decided, by name
+    at.selectbox(key="dispute_pick").select("D-1  (refund_payment, retried)").run()
     text = " ".join(m.value for m in at.markdown)
     assert len(at.expander) == 2 and any("Unknown policy ID" in w.value for w in at.warning)
     assert "Dispute outcome (D-1): refund_payment" in text and "the claim is true" in text
-    at.selectbox(key="pick").select("D-2  (keep_frozen)").run()
+    at.selectbox(key="dispute_pick").select("D-2  (keep_frozen)").run()
     text = " ".join(m.value for m in at.markdown)
     assert "Dispute outcome (D-2): keep_frozen" in text and "the claim is false" in text and "D-4" not in text
 
