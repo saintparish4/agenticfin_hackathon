@@ -7,7 +7,7 @@ from helpers import ev
 from streamlit.testing.v1 import AppTest
 
 import verify
-from obs import configure, emit, invariants, metrics
+from obs import configure, emit, invariants, metrics, provenance
 from obs.events import read_events
 from obs.from_teamlog import balances, convert, export, new_state
 
@@ -290,3 +290,31 @@ def test_a_qwen_call_logged_without_a_body_says_so_and_an_unknown_validation_wor
     assert [e.request for e in events if e.kind == "llm_call"][0] == {"logged_upstream": False}
     checks = {c.name: c.ok for c in invariants.check_all(events)}
     assert checks["log is complete and well-formed"] is False
+
+
+def test_the_picker_lists_every_dispute_under_its_own_id_and_opens_only_its_own_events(tmp_path):
+    _, events = write(tmp_path, convert(dispute_rows(), True, new_state())[0])
+    picks = provenance.groups(events, [])["Disputes"]
+    assert picks == {"D-1  (refund_payment, retried)": "p1", "D-2  (keep_frozen)": "tr-D-2",
+                     "D-4  (keep_frozen)": "tr-D-4"}
+    assert [(e.kind, e.dispute_id) for _, e in provenance.trace(events, "tr-D-2")] == [
+        ("dispute_filed", "D-2"), ("dispute_decision", "D-2")]
+    assert provenance.trace(events, None) == []
+    lone = ev("freeze", agents=["x"], trace_id="tr-9")  # a restriction that names no payment
+    assert provenance.groups([lone], [])["Frozen agents"] == {"x  (frozen by no single payment)": "tr-9"}
+
+
+def test_the_dashboard_scores_disputes_and_shows_the_exchange_behind_the_one_that_is_picked(tmp_path, monkeypatch):
+    write(tmp_path, convert(dispute_rows(), True, new_state())[0])
+    monkeypatch.setenv("OBS_RUNS_DIR", str(tmp_path))
+    at = AppTest.from_file("../../dashboard.py", default_timeout=30).run()
+    assert not at.exception and not at.error
+    assert [s.value for s in at.subheader][2:4] == ["Confusion matrix (disputes)", "Dispute outcomes"]
+    at.selectbox(key="group").select("Disputes").run()
+    at.selectbox(key="pick").select("D-1  (refund_payment, retried)").run()
+    text = " ".join(m.value for m in at.markdown)
+    assert len(at.expander) == 2 and any("Unknown policy ID" in w.value for w in at.warning)
+    assert "Dispute outcome (D-1): refund_payment" in text and "the claim is true" in text
+    at.selectbox(key="pick").select("D-2  (keep_frozen)").run()
+    text = " ".join(m.value for m in at.markdown)
+    assert "Dispute outcome (D-2): keep_frozen" in text and "the claim is false" in text and "D-4" not in text

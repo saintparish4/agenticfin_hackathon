@@ -13,10 +13,18 @@ from obs.events import Event
 from obs.invariants import Check
 
 
+def key(e: Event) -> str:
+    """What to hand trace() to see this event's story. Not every freeze or dispute
+    has a payment behind it; those are found by their trace id instead."""
+    return e.tx_id or e.trace_id
+
+
 def trace(events: list[Event], tx_id: str) -> list[tuple[int, Event]]:
-    """(depth, event) in tree order. A child logged before its parent (spans are
-    written on exit) or whose parent is missing is shown as a root, never dropped."""
-    mine = sorted((e for e in events if tx_id in (e.tx_id, e.trace_id)), key=lambda e: (e.t_start_ns, e.seq))
+    """(depth, event) in tree order, for a transaction id or a trace id. A child logged
+    before its parent (spans are written on exit) or whose parent is missing is shown
+    as a root, never dropped."""
+    mine = sorted((e for e in events if tx_id is not None and tx_id in (e.tx_id, e.trace_id)),
+                  key=lambda e: (e.t_start_ns, e.seq))
     ids = {e.span_id for e in mine}
     kids: dict[str | None, list[Event]] = defaultdict(list)
     for e in mine:
@@ -48,17 +56,18 @@ def cycle_edges(events: list[Event], cycle: Event) -> list[dict]:
 
 
 def groups(events: list[Event], checks: list[Check]) -> dict[str, dict[str, str]]:
-    """What the picker offers: group name -> {label: tx_id}. Empty groups are omitted."""
+    """What the picker offers: group name -> {label: transaction or trace id}. Empty groups are omitted.
+    A dispute is listed under its own id, so two disputes never share an entry."""
     sent = [e.tx_id for e in events if e.kind == "tx_sent"]
     known = set(sent)
-    retried = {e.tx_id for e in events if e.kind == "llm_call" and (e.attempt or 1) > 1}
+    retried = {e.dispute_id or e.tx_id for e in events if e.kind == "llm_call" and (e.attempt or 1) > 1}
     out = {
         "Invariant violations": {tx: tx for c in checks if c.ok is False for tx in c.offenders if tx in known},
-        "Frozen agents": {f"{a}  (frozen by {e.tx_id})": e.tx_id
+        "Frozen agents": {f"{a}  (frozen by {e.tx_id or 'no single payment'})": key(e)
                           for e in events if e.kind == "freeze" for a in e.agents},
         "Flagged cycles": {e.tx_id: e.tx_id for e in events if e.kind == "cycle_detected"},
-        "Disputes": {f"{e.tx_id}  ({e.decision}{', retried' if e.tx_id in retried else ''})": e.tx_id
-                     for e in events if e.kind == "dispute_decision"},
+        "Disputes": {f"{d}  ({e.decision}{', retried' if d in retried else ''})": key(e)
+                     for e in events if e.kind == "dispute_decision" for d in [e.dispute_id or e.tx_id]},
         **{f"{title} (latest 200)": {e.tx_id: e.tx_id for e in [e for e in events if e.kind == "tx_decision"
                                                                  and e.decision == word][-200:]}
            for title, word in (("Rejected", "reject"), ("Held", "hold"))},
