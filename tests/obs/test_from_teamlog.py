@@ -174,3 +174,27 @@ def test_the_dashboard_renders_a_converted_run_with_both_matrices_and_the_held_p
     at.selectbox(key="group").select("Flagged cycles").run()
     text = " ".join(m.value for m in at.markdown)
     assert "Rule that fired: `AML-001`" in text and "Flagged cycle" in text and "Dispute outcome" in text
+
+
+def test_a_restriction_that_names_its_payment_gives_the_fraud_scheme_a_time_to_detect(tmp_path):
+    rows = run_rows()
+    rows[14]["transaction_id"] = "p3"  # account.restricted, as the gateway now logs it
+    _, events = write(tmp_path, convert(rows, True, new_state())[0])
+    (ring,) = metrics.ttd_rows(events)
+    assert (ring["ring_id"], ring["hops"], ring["tx"], ring["detected_by"]) == ("layering", 2, 2, "p3")
+    assert ring["ns"] == (42 - 20) * NS  # first layering hop sent at 20 s, account restricted at 42 s
+    assert verify.headline(verify.load(str(tmp_path / "run.jsonl"))) == metrics.headline(events)
+
+
+def test_the_gateway_logs_the_payment_behind_a_restriction_and_still_works_without_one(service, reviewer, admin):
+    from agentcircuit.contracts import Account
+    from agentcircuit.shared.observability import capture_events
+
+    for name in ("a", "b"):
+        service.open_account(Account(run_id="run-1", account_id=name, agent_id=f"agent-{name}", currency="USD",
+                                     balance_cents=1000), caller=admin)
+    with capture_events() as log:
+        service.restrict_account(run_id="run-1", account_id="a", reason="x", evidence_ids=[], caller=reviewer,
+                                 payment_id="pay-123")
+        service.restrict_account(run_id="run-1", account_id="b", reason="x", evidence_ids=[], caller=reviewer)
+    assert [e["transaction_id"] for e in log if e["event_type"] == "account.restricted"] == ["pay-123", None]

@@ -88,6 +88,7 @@ def convert(rows: list[dict], final: bool, state: dict) -> tuple[list[dict], int
                 roles = ((r["sender_id"], label.get("sender_role")), (r["receiver_id"], label.get("receiver_role")))
                 bad = [account for account, role in roles if role and role != "honest"]
                 f["truth"] = bool(label["is_fraud"])
+                f["ring_id"] = label.get("scheme") if f["truth"] else None  # time to detect is per fraud scheme
                 f["attrs"] = {"event_type": what, "data": data, "label": label,
                               **({"fraud_agents": bad} if f["truth"] and bad else {})}
         elif what == "transaction.received":
