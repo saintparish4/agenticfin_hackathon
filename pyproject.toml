@@ -1,0 +1,25 @@
+[project]
+name = "agentcircuit"
+version = "0.1.0"
+description = "AgentCircuit: risk & payment section"
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.7",
+  "langgraph>=0.2",
+  "filelock>=3.12",
+]
+
+[project.optional-dependencies]
+live = ["litellm>=1.40"]
+persistence = ["pymongo>=4.6", "langgraph-checkpoint-mongodb>=0.1"]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["agentcircuit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
