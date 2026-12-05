@@ -117,7 +117,7 @@ def test_an_unknown_decision_or_component_and_a_lost_upstream_event_all_turn_the
         if damage == "decision":
             rows[2]["decision"] = "ESCALATED"
         elif damage == "component":
-            rows[12]["component"] = "dispute_agent"
+            rows[12]["component"] = "settlement_agent"
         else:
             del rows[12]
         (tmp_path / damage).mkdir()
@@ -225,3 +225,59 @@ def test_the_gateway_and_investigator_log_how_long_their_work_took(service, admi
     (decision,) = [e for e in events if e["event_type"] == "risk.decision"]
     assert decision["run_id"] == RUN and 0 < decision["end_ns"] - decision["start_ns"] < NS
     assert all(e["start_ns"] is None for e in events if e["event_type"] != "risk.decision")
+
+
+def qwen(seq, attempt, passed, at, **data):
+    """One model attempt as the dispute agent logs it: the exchange, its validation and its timing."""
+    errors = [] if passed else ["Unknown policy ID", "Refund exceeds original payment"]
+    body = {"attempt": attempt, "retry_count": attempt - 1, "request": {"model": "qwen-max", "messages": "[OMITTED]"},
+            "raw_response": '{"recommended_decision": "refund_payment"}', "error": None,
+            "validation": {"passed": passed, "errors": errors}, **data}
+    return row(seq, "qwen.call", "validation_passed" if passed else "validation_failed", "p1", at, "dispute_agent",
+               dispute_id="D-1", start_ns=1000, end_ns=1000 + 2 * NS, data=body)
+
+
+def dispute_rows():
+    """D-1: a true claim about payment p1, taken by the dispute agent: one failed model attempt, a retry,
+    a refund. D-2 and D-4 have no payment behind them and get the same answer. D-3 is still open."""
+    def filed(seq, dispute, valid, at, tx=None):
+        return row(seq, "ground_truth.label", "LABEL", tx, at, "simulator", dispute_id=dispute,
+                   trace_id=f"tr-{tx or dispute}", data={"kind": "dispute", "claim_valid": valid})
+
+    def decided(seq, dispute, word, at, tx=None, component="dispute_stub"):
+        return row(seq, "dispute.final_decision", word, tx, at, component, dispute_id=dispute,
+                   trace_id=f"tr-{tx or dispute}")
+
+    return payment(1, "p1", "a", "b", "APPROVED", 10) + [
+        filed(5, "D-1", True, 20, "p1"), qwen(6, 1, False, 23), qwen(7, 2, True, 26),
+        decided(8, "D-1", "refund_payment", 27, "p1", "dispute_agent"),
+        filed(9, "D-2", False, 30), decided(10, "D-2", "keep_frozen", 31),
+        filed(11, "D-3", True, 32),
+        filed(12, "D-4", True, 33), decided(13, "D-4", "keep_frozen", 34),
+        row(14, "run.summary", "SUMMARY", None, 60, "simulator"),
+    ]
+
+
+def test_a_qwen_call_becomes_the_model_exchange_and_the_validation_that_judged_it(tmp_path):
+    _, events = write(tmp_path, convert(dispute_rows(), True, new_state())[0])
+    calls = [e for e in events if e.kind == "llm_call"]
+    checks = [e for e in events if e.kind == "validation"]
+    assert [(e.component, e.attempt, e.dispute_id, e.t_end_ns - e.t_start_ns) for e in calls] == [
+        ("qwen", 1, "D-1", 2 * NS), ("qwen", 2, "D-1", 2 * NS)]
+    assert calls[0].request == {"model": "qwen-max", "messages": "[OMITTED]"}
+    assert calls[0].response == '{"recommended_decision": "refund_payment"}' and "request" not in calls[0].attrs["data"]
+    assert [(e.decision, e.attempt, e.reason) for e in checks] == [
+        ("invalid", 1, "Unknown policy ID; Refund exceeds original payment"), ("valid", 2, None)]
+    assert [e.parent_id for e in checks] == [e.span_id for e in calls]
+    lat = metrics.headline(events)["latency_ns"]
+    assert lat["qwen"] == {"n": 2, "p50": 2 * NS, "p95": 2 * NS, "p99": 2 * NS} and "dispute" not in lat
+
+
+def test_a_qwen_call_logged_without_a_body_says_so_and_an_unknown_validation_word_turns_the_log_red(tmp_path):
+    rows = dispute_rows()
+    del rows[5]["data"]["request"]
+    rows[6]["decision"] = "COMPLETED"  # a real upstream word, but not one a validation can end in
+    _, events = write(tmp_path, convert(rows, True, new_state())[0])
+    assert [e.request for e in events if e.kind == "llm_call"][0] == {"logged_upstream": False}
+    checks = {c.name: c.ok for c in invariants.check_all(events)}
+    assert checks["log is complete and well-formed"] is False

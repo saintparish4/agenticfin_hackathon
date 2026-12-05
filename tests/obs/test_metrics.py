@@ -37,7 +37,7 @@ def test_confusion_counts_agents_frozen_against_agents_the_simulator_labelled_fr
 
 def test_latency_is_self_time_so_the_llm_call_is_not_billed_to_its_parent():
     events = [
-        ev("dispute_decision", "dispute", t=0, dur=1000, tx_id="t1", span_id="d"),
+        ev("dispute_decision", "dispute", t=0, dur=1000, tx_id="t1", span_id="d", decision="approve_dispute"),
         ev("llm_call", "qwen", t=100, dur=700, tx_id="t1", parent_id="d", request={}),
         ev("validation", "dispute", t=900, tx_id="t1", parent_id="d", decision="valid"),
     ]

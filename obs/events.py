@@ -36,13 +36,17 @@ log = logging.getLogger("obs")
 Component = Literal["simulator", "risk", "graph", "dispute", "qwen", "gemini", "llm", "investigator", "obs"]
 Kind = Literal[
     "run_start", "run_end", "tx_sent", "tx_received", "check", "cycle_detected",
-    "freeze", "unfreeze", "tx_decision", "llm_call", "validation", "dispute_decision", "step", "obs_error",
+    "freeze", "unfreeze", "tx_decision", "llm_call", "validation", "dispute_filed", "dispute_decision", "step",
+    "obs_error",
 ]
-# Metrics key on these exact strings, so these three kinds have a closed vocabulary.
+# Metrics key on these exact strings, so these four kinds have a closed vocabulary.
+# The dispute words are the team's own (agentcircuit.shared.observability.DecisionValue).
 DECISIONS = {
     "tx_decision": {"approve", "reject", "hold"},
     "check": {"pass", "fail"},
     "validation": {"valid", "invalid"},
+    "dispute_decision": {"approve_dispute", "refund_payment", "unfreeze_account", "reject_dispute", "keep_frozen",
+                         "human_review"},
 }
 REQUIRED = {
     "tx_sent": ("tx_id", "src", "dst", "amount"),
@@ -53,6 +57,7 @@ REQUIRED = {
     "freeze": ("agents",),
     "unfreeze": ("agents",),
     "llm_call": ("request",),
+    "dispute_filed": ("dispute_id",),
 }
 
 
@@ -69,6 +74,7 @@ class Event(BaseModel):
     t_start_ns: int
     t_end_ns: int
     tx_id: str | None = None
+    dispute_id: str | None = None
     src: str | None = None
     dst: str | None = None
     agents: list[str] = []
