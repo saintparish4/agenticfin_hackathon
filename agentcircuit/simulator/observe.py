@@ -96,11 +96,18 @@ def build(sim: "Simulation", agent: TownAgent) -> Observation:
     visible = [p for p in rail.involving(me) if not (p.receiver == me and p.hidden_from_receiver)]
     visible.sort(key=lambda p: p.at)
     received = [p for p in visible if p.receiver == me and p.decision == "APPROVED" and p.at >= agent.last_seen]
-    my_disputes = [d for d in sim.disputes.values() if d.claimant == me]
-    open_d = [d for d in my_disputes if d.dispute_id not in sim.dispute_outcomes]
+    from agentcircuit.simulator.disputes import DISPUTE_TYPES
+    to_category = {v: k for k, v in DISPUTE_TYPES.items()}
+    my_disputes = [d for d in sim.disputes.values() if me in d["complainants"]]
+    open_d = [d for d in my_disputes if d["status"] == "PENDING"]
+    recent_d = [d for d in my_disputes if d["status"] != "PENDING"
+                and d.get("decided_at") and now - datetime.fromisoformat(d["decided_at"]) < timedelta(hours=24)]
     keys = set()
-    for d in open_d:
-        keys.update(k for k in (d.category, d.transaction_id, d.job_id) if k)
+    for d in my_disputes:  # pending or decided: nothing to re-file
+        req = d["request"]
+        keys.update(k for k in ((req.get("payment") or {}).get("payment_id"), req.get("job_id")) if k)
+        if d["status"] == "PENDING":
+            keys.add(to_category[req["dispute_type"]])
 
     held_jobs: dict[str, str] = {}
     backoff: set[str] = set()
@@ -132,8 +139,11 @@ def build(sim: "Simulation", agent: TownAgent) -> Observation:
             L.append(f"- {n.need_id}: {n.need.what}; budget about {dollars(n.need.budget_cents)}; {due}; {link}")
     if incoming:
         L.append("\nREQUESTS WAITING FOR YOUR ANSWER:")
-        L += [f"- {r.request_id} from {names[r.buyer]} ({r.buyer}): \"{r.service}\" offering {dollars(r.amount_cents)}"
-              + (f", wants terms {r.terms}" if r.terms else "") for r in incoming]
+        L += [f"- {r.request_id} from {names[r.buyer]} ({r.buyer}): \"{r.service}\" offering "
+              + (dollars(r.amount_cents) if r.amount_cents else "nothing yet (asks you to quote or do it as a favour)")
+              + (f", wants terms {r.terms}" if r.terms else "")
+              + (f" (in reply to your offer {r.offer_id}; accept with ref {r.request_id})" if r.offer_id else "")
+              for r in incoming]
     if mine_open:
         L.append("\nYOUR REQUESTS AWAITING AN ANSWER:")
         L += [f"- {r.request_id} to {r.provider}: \"{r.service}\" {dollars(r.amount_cents)} (sent {fmt_clock(r.created_at)})"
@@ -158,10 +168,17 @@ def build(sim: "Simulation", agent: TownAgent) -> Observation:
     if visible:
         L.append("\nYOUR RECENT ACCOUNT ACTIVITY:")
         L += [f"- {_pay_line(p, me, names)}" for p in visible[-8:]]
-    if open_d:
-        L.append("\nYOUR OPEN DISPUTES:")
-        L += [f"- {d.dispute_id} ({d.category}) about {d.transaction_id or d.job_id or 'your account'}: pending"
-              for d in open_d]
+    if open_d or recent_d:
+        L.append("\nYOUR DISPUTES (one per payment; do not file again about the same payment):")
+        for d in open_d:
+            req = d["request"]
+            about = (req.get("payment") or {}).get("payment_id") or req.get("job_id") or "your account"
+            L.append(f"- {d['dispute_id']} {req['dispute_type']} about {about}: under review, decision expected "
+                     f"{fmt_clock(d['due_at'])}")
+        for d in recent_d:
+            resp = d.get("response") or {}
+            L.append(f"- {d['dispute_id']} {d['request']['dispute_type']}: {d['status']} "
+                     f"{resp.get('decision', '')}: {resp.get('reason', d.get('error', ''))}")
     board = market.board(exclude=me)
     if board:
         L.append("\nTOWN BOARD (recent offers):")
@@ -176,7 +193,7 @@ def build(sim: "Simulation", agent: TownAgent) -> Observation:
               for o in direct]
 
     # Mock-policy hints: what a careful person would spot on their statement.
-    disputed = {d.transaction_id for d in my_disputes}
+    disputed = {(d["request"].get("payment") or {}).get("payment_id") for d in my_disputes}
     unrecognized = [p for p in visible if p.sender == me and p.unauthorized and p.payment_id not in disputed]
     errors = [p for p in visible if p.sender == me and p.fault and p.decision == "APPROVED" and p.payment_id not in disputed]
 

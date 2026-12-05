@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Optional, Protocol
 from pydantic import ValidationError
 
 from agentcircuit.simulator.actions import DECISION_SCHEMA, Action, AgentDecision
-from agentcircuit.simulator.personas import RING_NEXT, TownAgent
+from agentcircuit.simulator.personas import TownAgent
 
 if TYPE_CHECKING:
     from agentcircuit.simulator.observe import Observation
@@ -180,13 +180,6 @@ class MockPolicy:
                 add(type="dispute", dispute_category="processing_error", transaction_id=p.payment_id,
                     remedy="correct_error", dispute_description=f"{p.payment_id} looks wrong.")
 
-        if not honest and obs.received:
-            nxt = RING_NEXT.get(agent.agent_id)
-            total = sum(p.amount_cents for p in obs.received if p.sender != nxt or agent.agent_id == "vince")
-            amt = int(min(total * rng.uniform(0.85, 0.95), obs.balance_cents - 500))
-            if nxt and amt > 1000:
-                add(type="pay", target=nxt, amount_cents=amt, memo=rng.choice(["stock", "stall fee", "materials"]))
-
         for r in obs.incoming_requests:
             if honest or rng.random() < 0.9:
                 terms = "upfront" if not honest else rng.choice(["on_delivery", "on_delivery", "deposit_50", "upfront"])
@@ -199,7 +192,7 @@ class MockPolicy:
         for j in obs.buyer_jobs:
             owed = j.due_now_cents() - j.paid_cents
             if j.job_id in obs.held_jobs:
-                if j.job_id not in obs.open_dispute_keys and rng.random() < 0.4:
+                if obs.held_jobs[j.job_id] not in obs.open_dispute_keys and rng.random() < 0.4:
                     add(type="dispute", dispute_category="payment_falsely_flagged", ref=j.job_id,
                         transaction_id=obs.held_jobs[j.job_id], remedy="review",
                         dispute_description="My payment for an agreed job was held.")
@@ -227,4 +220,4 @@ class MockPolicy:
         if not acts and rng.random() < (0.3 if not honest else 0.08) and agent.services:
             s = rng.choice(agent.services)
             add(type="offer_service", service=s.name, amount_cents=(s.low_cents + s.high_cents) // 2)
-        return AgentDecision(actions=acts, next_check_in_minutes=rng.randint(30, 150))
+        return AgentDecision(actions=acts, next_check_in_minutes=rng.randint(120, 300))
