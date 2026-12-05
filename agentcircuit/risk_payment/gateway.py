@@ -33,7 +33,7 @@ from agentcircuit.contracts import (
     iso,
     utcnow,
 )
-from agentcircuit.shared.observability import ReasonCode, RunCounter, emit, new_id
+from agentcircuit.shared.observability import ReasonCode, RunCounter, Span, emit, new_id
 from agentcircuit.risk_payment import hold_queue, investigation, ledger
 from agentcircuit.risk_payment.assessment import assess
 from agentcircuit.risk_payment.detectors import DetectorConfig
@@ -131,6 +131,7 @@ class RiskPaymentService:
         payment_id = _payment_id(request)
         trace_id = request.trace_id or payment_id
         now = self.clock()
+        span = Span()  # times the whole evaluation; reported on risk.decision
 
         with self.repository.read(request.run_id) as uow:
             prior = self._replay(uow, request)
@@ -180,7 +181,7 @@ class RiskPaymentService:
         decision, meta = self.repository.atomic(request.run_id, _decide)
         if meta.get("replayed"):
             return decision
-        self._emit_decision(request, decision, meta, owners, trace_id, parent)
+        self._emit_decision(request, decision, meta, owners, trace_id, parent, span.timing())
         return decision
 
     # --------------------------------------------------------------- internals
@@ -229,7 +230,7 @@ class RiskPaymentService:
                            investigation_id=investigation_id, now=now)
         return decision
 
-    def _emit_decision(self, request, decision: PaymentDecision, meta, owners, trace_id, parent) -> None:
+    def _emit_decision(self, request, decision: PaymentDecision, meta, owners, trace_id, parent, timing) -> None:
         risk = meta.get("risk", {})
         cycle_agents: list[str] = []
         for s in risk.get("signals", []):
@@ -243,6 +244,8 @@ class RiskPaymentService:
             run_id=request.run_id,
             trace_id=trace_id,
             parent_span_id=parent,
+            start_ns=timing["start_ns"],
+            end_ns=timing["end_ns"],
             transaction_id=decision.payment_id,
             investigation_id=decision.investigation_id,
             agent_ids=owners,
