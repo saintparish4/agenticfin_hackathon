@@ -1,0 +1,55 @@
+# Investigator tool configuration.
+#
+# Every tool is read-only, schema-validated, scoped to the investigation's run
+# and bounded. Names, on/off and live/batch come from this file only. The
+# implementation must be registered in FUNCTIONS (tools/registry.py). Tools are
+# never loaded by import path.
+#
+# mode = "live"  : offered to the model in every investigation
+# mode = "batch" : offered only when the investigation runs in batch mode
+#                  (scripts/worker.py), never in a synchronous live run
+
+[tools.get_payment]
+enabled = true
+mode = "live"
+description = "Fetch the held payment request and its current decision."
+params = { payment_id = { type = "string", required = true } }
+
+[tools.get_account_activity]
+enabled = true
+mode = "live"
+description = "List recent settled transfers to or from an account in this run."
+max_results = 50
+params = { account_id = { type = "string", required = true }, limit = { type = "integer", required = false, min = 1, max = 50 } }
+
+[tools.run_detectors]
+enabled = true
+mode = "live"
+description = "Recompute the deterministic risk detectors for the held payment. Each detected pattern is issued as VERIFIED internal evidence."
+params = { payment_id = { type = "string", required = true } }
+
+[tools.get_policy]
+enabled = true
+mode = "live"
+description = "Return the text of a policy in the catalog."
+params = { policy_id = { type = "string", required = true } }
+
+[tools.ml_fraud_score]
+enabled = true
+mode = "batch"
+description = "Advisory fraud scores (Random Forest, MLP, GNN) for an account. Synthetic-trained. Returned as UNVERIFIED evidence."
+params = { account_id = { type = "string", required = true } }
+
+[tools.ml_similar_accounts]
+enabled = true
+mode = "batch"
+description = "Advisory GNN-embedding similarity (exact cosine) to other accounts in this run. UNVERIFIED evidence."
+max_results = 10
+params = { account_id = { type = "string", required = true }, k = { type = "integer", required = false, min = 1, max = 10 } }
+
+[tools.public_name_lookup]
+enabled = false
+mode = "batch"
+description = "Scoped public-name lookup via Nimble. Results are UNVERIFIED. No arbitrary URL fetch."
+max_results = 5
+params = { name = { type = "string", required = true } }
