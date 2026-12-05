@@ -405,7 +405,10 @@ class RiskPaymentService:
         now = self.clock()
 
         def _recover(uow: Any) -> str:
-            account = Account.model_validate(uow.get("accounts", account_id) or {})
+            doc = uow.get("accounts", account_id)
+            if doc is None:
+                raise ReviewError("account not found")
+            account = Account.model_validate(doc)
             if account.account_status is not AccountStatus.RESTRICTED or not account.restriction_id:
                 raise ReviewError("account is not restricted")
             ok = False
