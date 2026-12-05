@@ -227,7 +227,7 @@ class RiskPaymentService:
         investigation.create(uow, run_id=request.run_id, investigation_id=investigation_id,
                              payment_id=payment_id, now=now, signals=signals)
         hold_queue.enqueue(uow, run_id=request.run_id, payment_id=payment_id,
-                           investigation_id=investigation_id, now=now)
+                           investigation_id=investigation_id, now=now, idempotency_key=request.idempotency_key)
         return decision
 
     def _emit_decision(self, request, decision: PaymentDecision, meta, owners, trace_id, parent, timing) -> None:
