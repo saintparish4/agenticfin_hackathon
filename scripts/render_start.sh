@@ -5,6 +5,8 @@
 #
 # Each run is the real simulator writing its shared event log, with
 # obs.from_teamlog --follow turning it into the run log the dashboard tails.
+# Everything either process prints also goes to runs/<run id>.log, which is
+# where the dashboard's debug view (?debug=1) reads a traceback from.
 #
 #   LIVE_POLICY       mock (default: no key, no cost) or openrouter (needs OPENROUTER_API_KEY)
 #   LIVE_MAX_ACTIONS  actions per run (default 150)
@@ -15,6 +17,7 @@
 #   LIVE_SIM_ARGS     extra simulator flags, e.g. "--compromises-per-day 3"
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export PYTHONUNBUFFERED=1  # a traceback reaches runs/<run id>.log when it happens, not when the process exits
 
 POLICY="${LIVE_POLICY:-mock}"
 MAX_ACTIONS="${LIVE_MAX_ACTIONS:-150}"
@@ -29,15 +32,18 @@ fi
 mkdir -p runs
 
 pipeline() {
-  local i id follower
+  local i id follower status
   for i in $(seq 1 "$MAX_RUNS"); do
     id="town-$(date -u +%Y%m%d-%H%M%S)"
-    python -m obs.from_teamlog "runs/$id" --follow &
-    follower=$!
-    # shellcheck disable=SC2086  # LIVE_SIM_ARGS is a list of flags
-    python -m agentcircuit.simulator --policy "$POLICY" --max-actions "$MAX_ACTIONS" \
-      --seed "$((SEED + i - 1))" --run-id "$id" --quiet ${LIVE_SIM_ARGS:-} \
-      || echo "run $id stopped early" >&2
+    {
+      python -m obs.from_teamlog "runs/$id" --follow &
+      follower=$!
+      status=0
+      # shellcheck disable=SC2086  # LIVE_SIM_ARGS is a list of flags
+      python -m agentcircuit.simulator --policy "$POLICY" --max-actions "$MAX_ACTIONS" \
+        --seed "$((SEED + i - 1))" --run-id "$id" --quiet ${LIVE_SIM_ARGS:-} || status=$?
+      [ "$status" -eq 0 ] || echo "run $id stopped early: the simulator exited with status $status"
+    } > >(tee -a "runs/$id.log") 2>&1
     # The follower exits by itself once it has read the run summary. A run that
     # died before writing one is closed with a snapshot export of what it logged.
     for _ in $(seq 1 20); do kill -0 "$follower" 2>/dev/null || break; sleep 1; done
