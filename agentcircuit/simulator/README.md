@@ -27,11 +27,37 @@ responsiveness and job capacity. The needs create demand that crosses trades. Fo
 oven needs Hiro, Hiro's van needs Tobias, Tobias's parts need Jonah, Jonah's brakes need Tobias,
 and the regatta committee (Owen) needs nearly everyone.
 
-| Role (ground truth) | Agents |
-|---|---|
-| honest (16) | marisol, tobias, ada, hiro, priya, jonah, lena, samuel, rosa, kofi, elsie, dmitri, nadia, owen, grace, felix |
-| scammer (1) | vince: takes deposits for repairs and doesn't deliver |
-| mule (3) | cass → milo → jade → cass: pass money around the ring with business-sounding memos; milo also sells fake regatta seats |
+| Role (ground truth) | Agents | Driven by |
+|---|---|---|
+| honest (16) | marisol, tobias, ada, hiro, priya, jonah, lena, samuel, rosa, kofi, elsie, dmitri, nadia, owen, grace, felix | LLM |
+| scammer | vince: takes repair deposits and never does the work | script |
+| thief | rook: steals outboard motors from the marina at night and sells them | script |
+| front | cass: merch stall used as the laundering collector | script |
+| mule (5) | milo, jade, nico, tess, bram | script |
+
+Criminals act by script (`crime.py`), not the LLM. That way crimes happen at a set rate, every dirty
+payment carries exact ground truth, and the model's content filter can't stop them.
+
+## Crime and money laundering (`crime.py`)
+
+- **Where the dirty money comes from (placement):**
+  - cash brought in from outside town (the `cash` account, kept outside the town's books)
+  - Rook's stolen-goods sales
+  - Vince's scam deposits
+  - account takeovers
+- **One laundering operation** (one `case_id`) runs these steps in order:
+  1. cash deposits into the mules
+  2. **fan-in:** 5 or more accounts pay the collector within the hour
+  3. **two cycles:** collector → mule → mule → collector
+  4. **fan-out:** the collector pays 6 accounts within the hour
+  5. integration purchases from honest locals
+- **When operations start:** a new one begins whenever dirty payments fall below `--dirty-share`
+  (default 22%).
+- **Two styles:** `--laundering obvious` puts steps minutes apart with round amounts; `subtle` spreads
+  them over hours.
+- **If the bank freezes the collector,** the ring switches to another active mule.
+- **Labels follow the money:** every payment's `ground_truth.label` carries `label`, `scheme`,
+  `case_id`, `stage` (placement, layering or integration) and `pattern`.
 
 ## Actions (structured output, `actions.py`)
 
@@ -68,40 +94,56 @@ Payment labels (`data.label`, `data.is_fraud`, `data.scheme`):
 
 | scheme | label | rule |
 |---|---|---|
-| `null` | legit | honest ↔ honest, or a bad actor buying from an honest agent |
-| `scam_payment` | fraud | honest agent pays a bad actor |
-| `layering` | fraud | bad actor pays bad actor |
-| `unauthorized_payment` | fraud | injected account compromise (phished credentials) |
+| `null` | legit | ordinary trade between honest residents |
+| `laundering:cash_deposit` | fraud | cash from outside town deposited into a mule (placement) |
+| `laundering:fan_in` / `cycle` / `fan_out` | fraud | scripted laundering moves (layering) |
+| `laundering:integration` | fraud | the collector spends laundered money with honest locals |
+| `scam_payment` | fraud | a deposit paid to Vince, who never delivers |
+| `stolen_goods_sale` | fraud | a resident buying a stolen motor from Rook (proceeds of theft) |
+| `unauthorized_payment` | fraud | account takeover: a victim's account drained into a mule |
 | `processing_error:<fault>` | error | injected `duplicate`, `wrong_amount`, `wrong_receiver` or `lost_notice` |
-| `dispute_refund` | legit | refund initiated by the dispute desk |
+| `dispute_refund` | legit | refund made by the dispute desk |
 
-Each label also carries `sender_role`, `receiver_role`, `intended_receiver`,
-`intended_amount_cents`, `fault`, `initiated_by` and the risk decision at submission.
-
-The role-based rule is a design choice. A payment to Vince is labelled fraud even if he happens to
-deliver that job, because his offers exist to collect deposits. Job outcomes are in
-`sim_events.jsonl` for anyone who wants an outcome-based label instead.
+Each label also carries `case_id`, `stage`, `pattern`, `sender_role`, `receiver_role`,
+`intended_receiver`, `intended_amount_cents`, `fault`, `initiated_by` and the risk decision at the
+time the payment was submitted.
 
 Dispute labels (`data.kind = "dispute"`) carry `claim_valid` (whether the claim is true),
-`claimant_role`, `category`, and the cited payment's label and fault.
+`claimant_role`, `dispute_type`, and the cited payment's label and fault.
 
-## Disputes
+## Disputes (`disputes.py`)
 
-All four dispute types you asked for are possible, but rare:
+**Request** (simulator → dispute agent), one per dispute:
+`{dispute_id, run_id, filed_at, complainant_id, dispute_type, complaint, payment, job_id, account, evidence}`
 
-| Category | How it arises |
-|---|---|
-| Unauthorized payment | A rare compromise event (`--compromises-per-day`, default 0.5) moves money from an honest account to a mule. Elsie may also wrongly claim a payment she forgot. |
-| Payment falsely flagged | The risk engine holds or rejects a legitimate payment |
-| Account falsely frozen | The stub compliance reviewer (`bank_ops.py`) restricts an account after an investigation. Probability 0.35 after an AML-002 rejection and 0.03 after an inconclusive one, so honest accounts are sometimes frozen. |
-| Processing error | Fault injection in `rail.py`, about 2.8% of payments in total |
-| Service not delivered | Bad actors take payment and don't deliver |
+- `payment` is `{payment_id, sender_id, receiver_id, amount_cents, status}`, where `status` is
+  `EXECUTED`, `HELD` or `REJECTED`. It is `null` when the dispute is only about the account.
+- `account` is `{account_id, status, restriction_reason}`.
+- `evidence` lists facts the bank can observe (payment and job records, risk decision, history,
+  possible duplicates, restriction). It never contains ground truth.
+- `dispute_type` is one of `UNAUTHORIZED_PAYMENT`, `FALSELY_FLAGGED_PAYMENT`, `FALSELY_FROZEN_ACCOUNT`,
+  `PROCESSING_ERROR` or `SERVICE_NOT_DELIVERED`. The last one is still pending the dispute team's
+  agreement.
 
-`disputes.py` defines the interface for the Dispute Agent team:
-`DisputeBackend.submit(case)` / `poll(now) -> [DisputeOutcome]`. `DisputeCase.handoff` is the
-payload from `RiskPaymentService.dispute_handoff`, in the format already agreed with the dispute
-team. `StubDisputeResolver` decides with simple rules over observable facts only (never ground
-truth). To plug in the real agent, pass `Simulation(cfg, policy, dispute_backend=YourAdapter())`.
+**Response** (dispute agent → simulator):
+`{dispute_id, decision: APPROVE | REJECT, actions: [...], reason, decided_at}`
+
+- Each action is one of `REFUND_PAYMENT` (with `amount_cents`), `UNFREEZE_ACCOUNT`,
+  `CANCEL_HELD_PAYMENT` or `ALLOW_RESUBMISSION`.
+
+**Flow:**
+- **Asynchronous.** When a dispute is filed, the backend (`DisputeBackend.decide`) starts in the
+  background, and the decision is applied at a due time 2–6 simulated hours later. The run only waits
+  if the decision isn't ready by then.
+- **The stub is deliberately slow.** It takes `--dispute-latency` real seconds (default 20) to imitate
+  a model call. Its rules see only observable facts.
+- **If the backend fails,** the dispute is marked `FAILED`; no decision is invented.
+- **One dispute per payment** (or per job, or per account restriction). If the other party files about
+  the same payment, they join the existing dispute instead of opening a new one.
+- **A decided dispute can't be re-filed,** and each agent can file at most 3 disputes a day.
+
+Every dispute is stored in `sim_disputes`: the request and response exactly as exchanged, the status,
+what was applied, and the ground truth.
 
 ## Outputs (`runs/<run_id>/`)
 

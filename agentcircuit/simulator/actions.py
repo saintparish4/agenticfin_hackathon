@@ -118,9 +118,10 @@ Every action object has all fields; set unused ones to null. Money is integer ce
 `memo` (optional on any action, max 160 chars) is delivered to the other person as your message.
 Action types and the fields they need:
 - offer_service: service, amount_cents (price). Optional target (propose directly to one person).
-- request_service: target (provider id), service, amount_cents (what you offer to pay).
+- request_service: target (provider id), service, amount_cents (what you offer to pay; 0 = asking a
+    favour or for a quote).
     Optional ref = your need id (N-...) or an offer id (O-...). Optional terms you'd like.
-- accept_request: ref (R-... request id). Optional amount_cents (your final price, default theirs),
+- accept_request: ref (R-... request id, never an O- offer id). Optional amount_cents (your final price, default theirs),
     terms (upfront | deposit_50 | on_delivery), hours (how long the work takes).
 - decline_request: ref (R-... to decline/withdraw a request, or J-... to cancel a job). Optional memo.
 - deliver_service: ref (J-... job id). Only once the job is ready. Optional memo.
@@ -133,5 +134,6 @@ Action types and the fields they need:
     processing_error (duplicate, wrong amount or receiver, paid but not received),
     service_not_delivered (you paid and were cheated).
 Take up to 3 actions when there is something worth doing; return none only when you are genuinely
-waiting on others. next_check_in_minutes: when you would look at
-your phone again if nothing happens (you are notified of news anyway)."""
+waiting on others. You look at your phone a handful of times a day, so do everything useful now.
+next_check_in_minutes: when you would look again if nothing happens, usually 120-360 (news can
+still reach you sooner)."""

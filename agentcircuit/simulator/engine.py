@@ -32,16 +32,19 @@ from agentcircuit.shared.repository import InMemoryRepository
 from agentcircuit.simulator import observe
 from agentcircuit.simulator.actions import Action, AgentDecision
 from agentcircuit.simulator.bank_ops import BankOps, BankOpsConfig
+from agentcircuit.simulator.crime import CrimeConfig, CrimeEngine, ScriptedCriminalPolicy
 from agentcircuit.simulator.disputes import (
-    REFUND, UNFREEZE, DisputeBackend, DisputeCase, DisputeOutcome, StubDisputeResolver)
+    DISPUTE_TYPES, DisputeBackend, StubDisputeResolver, due_after, validate_response)
 from agentcircuit.simulator.market import ActionError, Market
-from agentcircuit.simulator.personas import ALL_AGENTS, RING, Notice, TownAgent
+from agentcircuit.simulator.personas import ALL_AGENTS, MULES, Notice, TownAgent
 from agentcircuit.simulator.policies import Policy
-from agentcircuit.simulator.rail import FaultConfig, PaymentRail, PaymentRecord
+from agentcircuit.simulator.rail import CASH, FaultConfig, PaymentRail, PaymentRecord
 from agentcircuit.simulator.store import MongoSimStore
 from agentcircuit.simulator.town import CURRENCY, END, START, dollars, fmt_clock
 
-MIN_CHECK_IN, MAX_CHECK_IN = 15, 600
+MIN_CHECK_IN, MAX_CHECK_IN = 60, 720
+CASH_FLOAT_CENTS = 100_000_000  # cash available to arrive from outside town
+DISPUTES_PER_DAY = 3
 
 
 def _said(memo: Optional[str]) -> str:
@@ -57,11 +60,16 @@ class SimConfig:
     seed: int = 7
     start: datetime = START
     end: datetime = END
-    batch_window_min: int = 15
+    batch_window_min: int = 30
     max_batch: int = 12
     fault_scale: float = 1.0
-    compromises_per_day: float = 0.5
+    compromises_per_day: float = 1.0
     hidden_credit_reveal_h: float = 18.0
+    max_checkins_per_day: int = 5  # per agent; keeps 1,000 actions spread over the whole weekend
+    laundering_style: str = "obvious"  # obvious | subtle
+    dirty_share: float = 0.22  # target share of dirty payments
+    dispute_latency_s: float = 20.0  # real seconds the stub dispute desk takes per decision
+    dispute_timeout_s: float = 180.0
     verbose: bool = True
     db: str = "memory"  # memory | mongodb (MONGODB_URI, MONGODB_DATABASE)
     # Own database by default, so simulator runs never land in the risk team's working
@@ -108,24 +116,27 @@ class Simulation:
         self.agents: dict[str, TownAgent] = {c.agent_id: c(cfg.run_id) for c in ALL_AGENTS}
         self.names = {a.agent_id: a.name for a in self.agents.values()}
         self.system_prompts = {a.agent_id: observe.system_prompt(a) for a in self.agents.values()}
+        self.names[CASH] = "cash deposit (mainland)"
         admin = Caller("sim-admin", cfg.run_id, frozenset({Role.ADMIN}))
         for a in self.agents.values():
             self.service.open_account(Account(run_id=cfg.run_id, account_id=a.account_id, agent_id=a.agent_id,
                                               currency=CURRENCY, balance_cents=a.balance_dollars * 100), caller=admin)
+        self.service.open_account(Account(run_id=cfg.run_id, account_id=f"acct-{CASH}", agent_id=CASH, currency=CURRENCY,
+                                          balance_cents=CASH_FLOAT_CENTS), caller=admin)
 
         self.market = Market()
         self.rail = PaymentRail(service=self.service, repo=self.repo, run_id=cfg.run_id, clock=lambda: self.now,
                                 rng=self.rng, faults=FaultConfig().scaled(cfg.fault_scale),
-                                roles={a.agent_id: a.role for a in self.agents.values()},
-                                accounts={a.agent_id: a.account_id for a in self.agents.values()})
+                                roles={**{a.agent_id: a.role for a in self.agents.values()}, CASH: "external"},
+                                accounts={**{a.agent_id: a.account_id for a in self.agents.values()}, CASH: f"acct-{CASH}"})
         self.bank = BankOps(service=self.service, repo=self.repo, run_id=cfg.run_id, clock=lambda: self.now,
                             rng=self.rng, rail=self.rail, notify=self.notify, schedule=self.schedule,
                             cfg=BankOpsConfig())
-        self.dispute_backend: DisputeBackend = dispute_backend or StubDisputeResolver(self, self.rng)
-        self.disputes: dict[str, DisputeCase] = {}
-        self.dispute_outcomes: dict[str, DisputeOutcome] = {}
-        self.dispute_truth: dict[str, dict[str, Any]] = {}
-        self._dispute_poll_pending = False
+        self.dispute_backend: DisputeBackend = dispute_backend or StubDisputeResolver(self, cfg.dispute_latency_s)
+        self.disputes: dict[str, dict[str, Any]] = {}  # dispute_id -> record (request, response, status, truth, ...)
+        self._dispute_tasks: dict[str, asyncio.Task] = {}
+        self.crime = CrimeEngine(self, self.rng, CrimeConfig(style=cfg.laundering_style, dirty_share=cfg.dirty_share))
+        self.scripted_policy = ScriptedCriminalPolicy(self.rng)
         self.job_attempts: dict[str, list[str]] = {}
         self.compromises: list[dict[str, Any]] = []
 
@@ -153,12 +164,14 @@ class Simulation:
         heapq.heappush(self.heap, _Item(at, next(self._seq), "wake", agent_id=agent.agent_id))
 
     def _reaction(self, agent: TownAgent) -> timedelta:
-        return timedelta(minutes=agent.responsiveness_min * self.rng.uniform(0.4, 1.6))
+        return timedelta(minutes=max(30, agent.responsiveness_min * self.rng.uniform(1.0, 2.5)))
 
     def notify(self, agent_id: str, text: str, urgent: bool = False) -> None:
+        if agent_id not in self.agents:  # e.g. the outside-cash account
+            return
         agent = self.agents[agent_id]
         agent.inbox.append(Notice(self.now, text, urgent))
-        if urgent:
+        if urgent and not self._over_quota(agent):
             self._set_wake(agent, self.now + self._reaction(agent), only_if_earlier=True)
 
     def _setup_world(self) -> None:
@@ -168,6 +181,7 @@ class Simulation:
                 if st.appears_at > self.cfg.start:
                     self.schedule(st.appears_at, "need",
                                   lambda a=a, st=st: self.notify(a.agent_id, f"New need: {st.need.what} ({st.need_id}).", True))
+        self.crime.setup()
         rate = self.cfg.compromises_per_day
         if rate > 0:
             t = self.cfg.start
@@ -206,14 +220,21 @@ class Simulation:
                 if top.kind == "world":
                     heapq.heappop(self.heap)
                     self.now = max(self.now, top.at)
-                    top.fn()
+                    result = top.fn()
+                    if asyncio.iscoroutine(result):
+                        await result
                     continue
                 await self._run_batch()
                 self._flush_store()
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            self.stop_reason = "interrupted by user"
+            raise
         except BaseException as exc:
             self.stop_reason = f"error: {type(exc).__name__}: {exc}"[:300]
             raise
         finally:
+            for task in self._dispute_tasks.values():
+                task.cancel()
             summary = self.summary()
             self.rail.counter.summary(run_id=self.cfg.run_id, component="simulator")
             self.service.counter.summary(run_id=self.cfg.run_id, component="risk_payment")
@@ -257,8 +278,11 @@ class Simulation:
             self.now = max(self.now, at)
             agent.next_wake = None
             agent.wakes += 1
+            day = self.now.date().isoformat()
+            agent.wakes_by_day[day] = agent.wakes_by_day.get(day, 0) + 1
             observations.append(observe.build(self, agent))
-        decisions = await asyncio.gather(*(self.policy.decide(a, o) for (_, a), o in zip(batch, observations)))
+        decisions = await asyncio.gather(*((self.scripted_policy if a.scripted else self.policy).decide(a, o)
+                                           for (_, a), o in zip(batch, observations)))
         for (at, agent), obs, dec in zip(batch, observations, decisions):
             self.now = max(self.now, at)
             self._apply(agent, obs, dec)
@@ -287,11 +311,16 @@ class Simulation:
             if self.cfg.verbose:
                 print(f"[{fmt_clock(self.now)}] #{self.actions:<4} {agent.agent_id:<7} {action.type:<16} "
                       f"{self._brief(action)} -> {result}"[:220], flush=True)
-        minutes = max(MIN_CHECK_IN, min(int(dec.next_check_in_minutes or 120), MAX_CHECK_IN))
+        minutes = max(MIN_CHECK_IN, min(int(dec.next_check_in_minutes or 180), MAX_CHECK_IN))
         wake = self.now + timedelta(minutes=minutes * self.rng.uniform(0.85, 1.15))
-        if any(n.urgent for n in agent.inbox):  # news arrived while this agent was deciding
+        if any(n.urgent for n in agent.inbox) and not self._over_quota(agent):  # news arrived while deciding
             wake = min(wake, self.now + self._reaction(agent))
+        if self._over_quota(agent):  # done for today: next look is tomorrow morning
+            wake = max(wake, agent.next_awake(self.now.replace(hour=0, minute=0) + timedelta(days=1)))
         self._set_wake(agent, wake, only_if_earlier=False)
+
+    def _over_quota(self, agent: TownAgent) -> bool:
+        return agent.wakes_by_day.get(self.now.date().isoformat(), 0) >= self.cfg.max_checkins_per_day
 
     @staticmethod
     def _brief(a: Action) -> str:
@@ -405,8 +434,9 @@ class Simulation:
         if rec.job_id:
             self.job_attempts.setdefault(rec.job_id, []).append(rec.payment_id)
         self.log("payment", payment_id=rec.payment_id, sender=rec.sender, receiver=rec.receiver,
-                 amount_cents=rec.amount_cents, decision=rec.decision, job_id=rec.job_id,
-                 initiated_by=rec.initiated_by, label=rec.label, scheme=rec.scheme, fault=rec.fault)
+                 amount_cents=rec.amount_cents, decision=rec.decision, job_id=rec.job_id, memo=rec.memo,
+                 initiated_by=rec.initiated_by, label=rec.label, scheme=rec.scheme, fault=rec.fault,
+                 case_id=rec.case_id, stage=rec.stage, pattern=rec.pattern)
         if rec.decision == "APPROVED":
             job = self.market.jobs.get(rec.job_id) if rec.job_id else None
             if job is not None:
@@ -433,15 +463,23 @@ class Simulation:
 
     # ------------------------------------------------------------- disputes
 
+    def _dispute_key(self, kind: str, rec: Optional[PaymentRecord], job_id: Optional[str], me: str) -> str:
+        """One dispute per payment (shared by both parties), per job, or per account restriction."""
+        if rec is not None:
+            return f"pay:{rec.payment_id}"
+        if job_id:
+            return f"job:{job_id}"
+        return f"restriction:{self.rail.restriction_id(me) or me}"
+
     def _do_dispute(self, agent: TownAgent, a: Action) -> str:
         if not a.dispute_category:
             raise ActionError("dispute needs `dispute_category`")
         if not a.dispute_description:
             raise ActionError("dispute needs `dispute_description`")
         me = agent.agent_id
-        open_mine = [d for d in self.disputes.values() if d.claimant == me and d.dispute_id not in self.dispute_outcomes]
-        if len(open_mine) >= 3:
-            raise ActionError("you already have 3 open disputes; wait for a decision")
+        today = self.now.date().isoformat()
+        if sum(1 for d in self.disputes.values() if me in d["complainants"] and d["filed_at"][:10] == today) >= DISPUTES_PER_DAY:
+            raise ActionError(f"you have filed {DISPUTES_PER_DAY} disputes today; wait for decisions")
         rec = None
         if a.transaction_id:
             rec = self.rail.payments.get(a.transaction_id)
@@ -454,50 +492,100 @@ class Simulation:
             job = self.market.jobs.get(a.ref)
             if job is None or me not in (job.buyer, job.provider):
                 raise ActionError(f"{a.ref} is not one of your jobs")
-        if a.dispute_category == "service_not_delivered" and job is None and (rec is None or not rec.job_id):
+        job_id = job.job_id if job else (rec.job_id if rec else None)
+        if a.dispute_category == "service_not_delivered" and not job_id:
             raise ActionError("service_not_delivered disputes need the job id in `ref`")
-        for d in open_mine:
-            if d.category == a.dispute_category and d.transaction_id == a.transaction_id and d.job_id == (job and job.job_id):
-                raise ActionError(f"you already filed {d.dispute_id} about this")
+        if a.dispute_category == "account_falsely_frozen" and self.rail.account_status(me) != "RESTRICTED":
+            raise ActionError("your account is not frozen")
+
+        key = self._dispute_key(a.dispute_category, rec, None if rec else job_id, me)
+        for d in self.disputes.values():
+            if d["key"] != key:
+                continue
+            if d["status"] == "PENDING":
+                if me not in d["complainants"]:
+                    d["complainants"].append(me)
+                    d["co_complaints"].append({"complainant_id": agent.account_id, "complaint": a.dispute_description})
+                    self._store_dispute(d)
+                    return f"joined {d['dispute_id']} (already under review, decision expected {fmt_clock(d['due_at'])})"
+                raise ActionError(f"{d['dispute_id']} about this is already under review")
+            resp = d.get("response") or {}
+            raise ActionError(f"{d['dispute_id']} about this was already decided: {resp.get('decision')}. "
+                              f"{resp.get('reason', '')}")
 
         dispute_id = f"D-{len(self.disputes) + 1}"
-        caller = Caller(f"agent:{me}", self.cfg.run_id, frozenset({Role.AGENT}), frozenset({agent.account_id}))
-        handoff = None
-        if rec is not None:
-            handoff = self.service.dispute_handoff(run_id=self.cfg.run_id, payment_id=rec.payment_id,
-                                                   complainant_id=agent.account_id, complaint=a.dispute_description,
-                                                   uploaded_evidence=[], caller=caller)
-        case = DisputeCase(
-            dispute_id=dispute_id, run_id=self.cfg.run_id, claimant=me, claimant_account=agent.account_id,
-            category=a.dispute_category, description=a.dispute_description, remedy=a.remedy, filed_at=self.now,
-            transaction_id=rec.payment_id if rec else None, job_id=job.job_id if job else (rec.job_id if rec else None),
-            handoff=handoff,
-            context={"payment": rec.observable() if rec else None,
-                     "job": self.job(job.job_id) if job else None,
-                     "account_status": self.rail.account_status(me),
-                     "restriction_id": self.rail.restriction_id(me)},
-        )
-        self.disputes[dispute_id] = case
+        request = self._dispute_request(dispute_id, agent, a, rec, job_id)
+        truth = self._dispute_truth(a.dispute_category, agent, rec, job_id)
+        due = self.now + due_after(self.rng)
+        record = {"dispute_id": dispute_id, "run_id": self.cfg.run_id, "key": key, "status": "PENDING",
+                  "complainants": [me], "co_complaints": [], "request": request, "response": None,
+                  "decided_by": self.dispute_backend.name, "filed_at": self.now.isoformat(), "due_at": due,
+                  "decided_at": None, "applied": [], "ground_truth": truth}
+        self.disputes[dispute_id] = record
         self.market.rep(me).disputes_filed += 1
-        truth = self._dispute_truth(case, agent)
-        self.dispute_truth[dispute_id] = truth
         trace = rec.trace_id if rec else f"tr-{dispute_id}"
         emit(event_type="ground_truth.label", run_id=self.cfg.run_id, component="simulator", trace_id=trace,
-             dispute_id=dispute_id, transaction_id=case.transaction_id, agent_ids=[me], decision="LABEL",
+             dispute_id=dispute_id, transaction_id=rec.payment_id if rec else None, agent_ids=[me], decision="LABEL",
              reason_code="GROUND_TRUTH", data={"kind": "dispute", **truth})
-        self.log("dispute.filed", **case.to_json(), truth=truth)
-        self.dispute_backend.submit(case)
-        if not self._dispute_poll_pending:
-            self._dispute_poll_pending = True
-            self.schedule(self.now + timedelta(minutes=30), "dispute-poll", self._poll_disputes)
-        return f"filed {dispute_id}"
+        self.log("dispute.filed", dispute_id=dispute_id, request=request, truth=truth, due_at=due.isoformat())
+        self._store_dispute(record)
+        try:  # start deciding now, in the background; applied at `due` in simulated time
+            self._dispute_tasks[dispute_id] = asyncio.get_running_loop().create_task(self.dispute_backend.decide(request))
+        except RuntimeError:
+            pass  # no event loop (direct calls in tests): decided when due
+        self.schedule(due, "dispute-due", lambda d=dispute_id: self._dispute_due(d))
+        return f"filed {dispute_id}; decision expected {fmt_clock(due)}"
 
-    def _dispute_truth(self, case: DisputeCase, agent: TownAgent) -> dict[str, Any]:
-        rec = self.rail.payments.get(case.transaction_id) if case.transaction_id else None
-        job = self.market.jobs.get(case.job_id) if case.job_id else None
-        cat = case.category
+    def _dispute_request(self, dispute_id: str, agent: TownAgent, a: Action, rec: Optional[PaymentRecord],
+                         job_id: Optional[str]) -> dict[str, Any]:
+        """The request in the agreed schema. Evidence is what the bank can observe, never ground truth."""
+        me = agent.agent_id
+        evidence: list[dict[str, str]] = []
+
+        def ev(kind: str, text: str) -> None:
+            evidence.append({"evidence_id": f"{dispute_id}-ev{len(evidence) + 1}", "kind": kind, "description": text})
+
+        payment = None
+        if rec is not None:
+            status = {"APPROVED": "EXECUTED"}.get(rec.decision, rec.decision)
+            payment = {"payment_id": rec.payment_id, "sender_id": self.rail.accounts[rec.sender],
+                       "receiver_id": self.rail.accounts[rec.receiver], "amount_cents": rec.amount_cents,
+                       "status": status}
+            ev("payment_record", f"{rec.payment_id}: {dollars(rec.amount_cents)} {rec.sender} -> {rec.receiver} at "
+                                 f"{rec.at:%a %H:%M}, memo \"{rec.memo}\", status {status}")
+            if rec.decision != "APPROVED":
+                ev("risk_decision", f"risk service: {rec.decision}, reason codes {list(rec.reason_codes) or ['-']}, "
+                                    f"rules {list(rec.rule_ids) or ['-']}, score {rec.risk_score}")
+            prior = sum(1 for p in self.rail.payments.values()
+                        if {p.sender, p.receiver} == {rec.sender, rec.receiver} and p.decision == "APPROVED" and p.at < rec.at)
+            ev("history", f"{prior} earlier approved payments between these two accounts")
+            for d in self.duplicates_of(rec.payment_id):
+                ev("possible_duplicate", f"{d}: same sender, receiver and amount within 30 minutes")
+        job = self.market.jobs.get(job_id) if job_id else None
+        if job is not None:
+            ev("job_record", f"{job.job_id}: {job.buyer} ordered \"{job.service}\" from {job.provider} for "
+                             f"{dollars(job.price_cents)} ({job.terms}), accepted {job.accepted_at:%a %H:%M}, "
+                             f"due {job.ready_at:%a %H:%M}, status {job.status}, paid {dollars(job.paid_cents)}")
+        status = self.rail.account_status(me)
+        restriction = next((f for f in reversed(self.bank.freezes) if f["agent"] == me), None) if status == "RESTRICTED" else None
+        if restriction:
+            ev("restriction", f"restricted {restriction['at'][:16]}: {restriction['reason']}")
+        st = self.standing(me)
+        ev("account_history", f"{agent.name}: {st['jobs_completed']} jobs completed for others, "
+                              f"{st['jobs_bought']} bought, {st['upheld_against']} upheld complaints")
+        return {
+            "dispute_id": dispute_id, "run_id": self.cfg.run_id, "filed_at": self.now.isoformat(),
+            "complainant_id": agent.account_id, "dispute_type": DISPUTE_TYPES[a.dispute_category],
+            "complaint": a.dispute_description, "payment": payment, "job_id": job_id,
+            "account": {"account_id": agent.account_id, "status": status,
+                        "restriction_reason": restriction["reason"] if restriction else None},
+            "evidence": evidence,
+        }
+
+    def _dispute_truth(self, cat: str, agent: TownAgent, rec: Optional[PaymentRecord], job_id: Optional[str]) -> dict[str, Any]:
+        job = self.market.jobs.get(job_id) if job_id else None
         if cat == "unauthorized_payment":
-            valid = bool(rec and rec.unauthorized)
+            valid = bool(rec and rec.unauthorized and rec.sender == agent.agent_id)
         elif cat == "payment_falsely_flagged":
             valid = bool(rec and rec.investigation_id and rec.label == "legit")
         elif cat == "account_falsely_frozen":
@@ -508,9 +596,9 @@ class Simulation:
             valid = bool(job and job.paid_cents > 0 and job.status == "accepted" and self.now >= job.ready_at)
         else:
             valid = None
-        return {"category": cat, "claim_valid": valid, "claimant_role": agent.role,
-                "payment_label": rec.label if rec else None, "payment_scheme": rec.scheme if rec else None,
-                "fault": rec.fault if rec else None,
+        return {"category": cat, "dispute_type": DISPUTE_TYPES.get(cat), "claim_valid": valid,
+                "claimant_role": agent.role, "payment_label": rec.label if rec else None,
+                "payment_scheme": rec.scheme if rec else None, "fault": rec.fault if rec else None,
                 "provider_role": self.agents[job.provider].role if job else None}
 
     def _has_faulty_twin(self, rec: PaymentRecord) -> bool:
@@ -518,51 +606,89 @@ class Simulation:
                    and p.amount_cents == rec.amount_cents and abs((p.at - rec.at).total_seconds()) < 120
                    for p in self.rail.payments.values() if p is not rec)
 
-    def _poll_disputes(self) -> None:
-        self._dispute_poll_pending = False
-        for out in self.dispute_backend.poll(self.now):
-            self._apply_outcome(out)
-        if any(d not in self.dispute_outcomes for d in self.disputes):
-            self._dispute_poll_pending = True
-            self.schedule(self.now + timedelta(minutes=30), "dispute-poll", self._poll_disputes)
+    async def _dispute_due(self, dispute_id: str) -> None:
+        """The decision is due in simulated time. If the backend is still working, wait for it here."""
+        record = self.disputes[dispute_id]
+        task = self._dispute_tasks.pop(dispute_id, None)
+        try:
+            coro = task if task is not None else self.dispute_backend.decide(record["request"])
+            response = validate_response(await asyncio.wait_for(coro, self.cfg.dispute_timeout_s), dispute_id)
+        except Exception as exc:  # timeout, bad response, backend error: no decision is invented
+            record["status"], record["error"] = "FAILED", f"{type(exc).__name__}: {exc}"[:300]
+            self._store_dispute(record)
+            self.log("dispute.failed", dispute_id=dispute_id, error=record["error"])
+            for who in record["complainants"]:
+                self.notify(who, f"Harbor Mutual could not decide dispute {dispute_id}. You may file it again.", True)
+            return
+        self._apply_response(record, response)
 
-    def _apply_outcome(self, out: DisputeOutcome) -> None:
-        case = self.disputes[out.dispute_id]
-        self.dispute_outcomes[out.dispute_id] = out
-        notes = []
-        if out.decision == REFUND and out.refund_from and out.refund_to and out.refund_cents > 0:
-            available = self.rail.balance(out.refund_from)
-            amount = min(out.refund_cents, available)
-            if amount <= 0:
-                notes.append("refund could not be collected: payee balance is empty")
+    def _apply_response(self, record: dict[str, Any], resp: dict[str, Any]) -> None:
+        req = record["request"]
+        record.update(status="DECIDED", response=resp, decided_at=self.now.isoformat())
+        pay = self.rail.payments.get(req["payment"]["payment_id"]) if req.get("payment") else None
+        job = self.market.jobs.get(req["job_id"]) if req.get("job_id") else None
+        claimant = record["complainants"][0]
+        applied: list[str] = []
+        if resp["decision"] == "APPROVE":
+            for act in resp.get("actions") or []:
+                applied.append(self._apply_action(act, record, pay, job, claimant))
+            if pay is not None and pay.hidden_from_receiver:
+                self._reveal(pay)
+                applied.append("delayed credit posted")
+        record["applied"] = applied
+        self._store_dispute(record)
+        emit(event_type="dispute.final_decision", run_id=self.cfg.run_id, component=self.dispute_backend.name,
+             trace_id=pay.trace_id if pay else f"tr-{record['dispute_id']}", dispute_id=record["dispute_id"],
+             transaction_id=pay.payment_id if pay else None, agent_ids=record["complainants"],
+             decision="approve_dispute" if resp["decision"] == "APPROVE" else "reject_dispute", reason_code="OK",
+             reason=resp.get("reason", ""), data={"dispute_type": req["dispute_type"], "actions": resp.get("actions"),
+                                                  "applied": applied})
+        self.log("dispute.decided", dispute_id=record["dispute_id"], response=resp, applied=applied,
+                 claim_valid=record["ground_truth"].get("claim_valid"))
+        extra = f" Done: {'; '.join(applied)}." if applied else ""
+        for who in record["complainants"]:
+            self.notify(who, f"Dispute {record['dispute_id']} {resp['decision']}D: {resp.get('reason', '')}{extra}", True)
+
+    def _apply_action(self, act: dict[str, Any], record: dict[str, Any], pay: Optional[PaymentRecord],
+                      job: Any, claimant: str) -> str:
+        kind = act["type"]
+        if kind == "UNFREEZE_ACCOUNT":
+            return "account unfrozen" if self.bank.unfreeze(claimant, f"dispute {record['dispute_id']}") else "account was not frozen"
+        if kind == "CANCEL_HELD_PAYMENT":
+            if pay is not None and self.bank.reject_held(pay.payment_id, f"cancelled after dispute {record['dispute_id']}"):
+                return f"held payment {pay.payment_id} cancelled"
+            return "no held payment to cancel"
+        if kind == "ALLOW_RESUBMISSION":
+            if pay is not None:
+                self.notify(pay.sender, f"Harbor Mutual cleared your payment to {pay.receiver} after dispute "
+                                        f"{record['dispute_id']}: please send it again.", True)
+                return f"{pay.sender} told to send the payment again"
+            return "nothing to resubmit"
+        if kind == "REFUND_PAYMENT":
+            if pay is not None:
+                src, dst = pay.receiver, pay.sender
+            elif job is not None:
+                src, dst = job.provider, job.buyer
             else:
-                for rec in self.rail.pay(out.refund_from, out.refund_to, amount, f"refund {out.dispute_id}",
-                                         initiated_by="bank", inject_faults=False):
-                    self._settle(rec)
-                    notes.append(f"refund {rec.payment_id} {dollars(rec.amount_cents)}: {rec.decision}")
-                    if rec.decision == "APPROVED":
-                        self.notify(out.refund_from, f"Harbor Mutual debited {dollars(rec.amount_cents)} from your "
-                                                     f"account as a refund to {out.refund_to} after dispute {out.dispute_id}.", True)
-                        if case.category in ("service_not_delivered", "unauthorized_payment"):
-                            self.market.rep(out.refund_from).disputes_upheld_against += 1
-        if out.unfreeze and out.decision == UNFREEZE:
-            notes.append("account unfrozen" if self.bank.unfreeze(out.unfreeze, f"dispute {out.dispute_id}: {out.reason}")
-                         else "account was not frozen")
-        if out.close_hold and self.bank.reject_held(out.close_hold, f"closed after dispute {out.dispute_id}; sender may resend"):
-            notes.append(f"hold on {out.close_hold} closed; you may send the payment again")
-        if out.reveal_payment and out.reveal_payment in self.rail.payments:
-            self._reveal(self.rail.payments[out.reveal_payment])
-        truth = self.dispute_truth.get(out.dispute_id, {})
-        emit(event_type="dispute.final_decision", run_id=self.cfg.run_id, component="dispute_stub",
-             trace_id=(self.rail.payments[case.transaction_id].trace_id if case.transaction_id else f"tr-{case.dispute_id}"),
-             dispute_id=case.dispute_id, transaction_id=case.transaction_id, agent_ids=[case.claimant],
-             decision=out.decision, reason_code="OK", reason=out.reason,
-             data={"category": case.category, "refund_cents": out.refund_cents, "notes": notes})
-        self.log("dispute.decided", dispute_id=out.dispute_id, decision=out.decision, reason=out.reason,
-                 notes=notes, claim_valid=truth.get("claim_valid"))
-        extra = f" ({'; '.join(notes)})" if notes else ""
-        self.notify(case.claimant, f"Dispute {out.dispute_id} decided: {out.decision.replace('_', ' ')}: "
-                                   f"{out.reason}{extra}.", True)
+                return "refund skipped: no payment or job"
+            amount = min(act["amount_cents"], self.rail.balance(src))
+            if amount <= 0 or self.rail.account_status(src) != "ACTIVE":
+                return f"refund of {dollars(act['amount_cents'])} could not be collected from {src}"
+            notes = []
+            for r in self.rail.pay(src, dst, amount, f"refund {record['dispute_id']}", initiated_by="bank", inject_faults=False):
+                self._settle(r)
+                notes.append(f"refund {r.payment_id} {dollars(r.amount_cents)} {src} -> {dst}: {r.decision}")
+                if r.decision == "APPROVED":
+                    self.notify(src, f"Harbor Mutual took {dollars(r.amount_cents)} from your account as a refund to "
+                                     f"{dst} (dispute {record['dispute_id']}).", True)
+                    if record["request"]["dispute_type"] in ("SERVICE_NOT_DELIVERED", "UNAUTHORIZED_PAYMENT"):
+                        self.market.rep(src).disputes_upheld_against += 1
+            return "; ".join(notes)
+        return f"unknown action {kind}"
+
+    def _store_dispute(self, record: dict[str, Any]) -> None:
+        if self.store:
+            self.store.upsert_dispute({k: v for k, v in record.items() if k != "key"})
 
     # =========================================================== world events
 
@@ -570,7 +696,7 @@ class Simulation:
         """A phished account: someone with the victim's credentials pays a ring member."""
         victims = [a for a in self.agents.values() if a.honest and self.rail.account_status(a.agent_id) == "ACTIVE"
                    and self.rail.balance(a.agent_id) >= 20_000]
-        mules = [m for m in RING if self.rail.account_status(m) == "ACTIVE"]
+        mules = [m for m in MULES if self.rail.account_status(m) == "ACTIVE"]
         if not victims or not mules:
             return
         victim, mule = self.rng.choice(victims), self.rng.choice(mules)
@@ -617,6 +743,9 @@ class Simulation:
                 if p is not rec and p.decision == "APPROVED" and p.sender == rec.sender and p.receiver == rec.receiver
                 and p.amount_cents == rec.amount_cents and abs((p.at - rec.at).total_seconds()) <= 1800]
 
+    def now_time(self) -> datetime:
+        return self.now
+
     def standing(self, agent_id: str) -> dict[str, int]:
         r = self.market.rep(agent_id)
         return {"jobs_completed": r.jobs_completed, "jobs_bought": r.jobs_bought,
@@ -641,13 +770,14 @@ class Simulation:
         jobs = list(self.market.jobs.values())
         disputes = []
         for d in self.disputes.values():
-            out = self.dispute_outcomes.get(d.dispute_id)
-            t = self.dispute_truth.get(d.dispute_id, {})
-            disputes.append({"id": d.dispute_id, "claimant": d.claimant, "role": t.get("claimant_role"),
-                             "category": d.category, "transaction_id": d.transaction_id, "job_id": d.job_id,
-                             "claim_valid": t.get("claim_valid"), "decision": out.decision if out else "pending",
-                             "reason": out.reason if out else ""})
+            req, resp, t = d["request"], d.get("response") or {}, d["ground_truth"]
+            disputes.append({"id": d["dispute_id"], "complainants": d["complainants"], "role": t.get("claimant_role"),
+                             "type": req["dispute_type"], "payment_id": (req.get("payment") or {}).get("payment_id"),
+                             "job_id": req.get("job_id"), "claim_valid": t.get("claim_valid"),
+                             "status": d["status"], "decision": resp.get("decision"), "reason": resp.get("reason", ""),
+                             "applied": d.get("applied", [])})
         end_money = self.rail.total_money()
+        cash_in = self.rail.cash_brought_in()
         return {
             "run_id": self.cfg.run_id,
             "stop_reason": self.stop_reason,
@@ -667,12 +797,18 @@ class Simulation:
                 "volume_approved_cents": sum(p.amount_cents for p in pays if p.decision == "APPROVED"),
             },
             "compromises": self.compromises,
+            "crime": {"cases": [{**c, "payments": len(c["payments"]),
+                                 "by_pattern": dict(Counter(p["pattern"] for p in c["payments"])),
+                                 "by_decision": dict(Counter(p["decision"] for p in c["payments"]))}
+                                for c in self.crime.cases],
+                      "thefts": self.crime.thefts, "dirty_share": round(self.crime.dirty_share(), 3)},
             "investigations": self.bank.investigations,
             "freezes": self.bank.freezes,
             "unfreezes": self.bank.unfreezes,
             "disputes": disputes,
             "jobs": {"requests": len(self.market.requests), **dict(Counter(j.status for j in jobs))},
-            "money": {"start_cents": self.start_money, "end_cents": end_money, "conserved": end_money == self.start_money},
+            "money": {"start_cents": self.start_money, "cash_brought_in_cents": cash_in, "end_cents": end_money,
+                      "conserved": end_money == self.start_money + cash_in},
             "balances": {a: {"start": self.start_balances[a], "end": self.rail.balance(a),
                              "status": self.rail.account_status(a), "role": self.agents[a].role}
                          for a in self.agents},

@@ -41,12 +41,24 @@ def build_data(run_dir: Path) -> dict[str, Any]:
             run_id = ev.get("run_id", run_id)
         elif kind == "payment":
             if ev["decision"] == "APPROVED":
-                balances[ev["sender"]] -= ev["amount_cents"]
-                balances[ev["receiver"]] += ev["amount_cents"]
-            pending.append({"k": "payment", "id": ev["payment_id"], "from": ev["sender"], "to": ev["receiver"],
-                            "amount": ev["amount_cents"], "decision": ev["decision"], "by": ev["initiated_by"],
-                            "label": ev.get("label"), "scheme": ev.get("scheme"), "fault": ev.get("fault"),
-                            "job": ev.get("job_id")})
+                for who, sign in ((ev["sender"], -1), (ev["receiver"], 1)):
+                    if who in balances:  # the outside-cash account is not drawn
+                        balances[who] += sign * ev["amount_cents"]
+            pay = {"k": "payment", "id": ev["payment_id"], "from": ev["sender"], "to": ev["receiver"],
+                   "amount": ev["amount_cents"], "decision": ev["decision"], "by": ev["initiated_by"],
+                   "label": ev.get("label"), "scheme": ev.get("scheme"), "fault": ev.get("fault"),
+                   "job": ev.get("job_id"), "case": ev.get("case_id"), "pattern": ev.get("pattern")}
+            if ev.get("initiated_by") == "crime":
+                # Scripted criminal payments are their own steps, so laundering is visible on the map.
+                sender = "_cash" if ev["sender"] == "cash" else ev["sender"]
+                steps.append({"i": len(steps) + 1, "t": ev["t"], "agent": sender, "type": "pay", "target": ev["receiver"],
+                              "ref": ev.get("case_id"), "amount": ev["amount_cents"], "service": None,
+                              "memo": ev.get("memo"), "terms": None, "hours": None, "category": None, "tx": None,
+                              "desc": None, "remedy": None, "result": f"{ev['payment_id']}: {ev['decision']}",
+                              "ok": True, "events": [pay], "balances": dict(balances), "crime": True,
+                              "pattern": ev.get("pattern")})
+            else:
+                pending.append(pay)
         elif kind in ("dispute.filed", "dispute.decided", "compromise"):
             pending.append({"k": kind, **{k: v for k, v in ev.items() if k not in ("kind", "handoff", "context")}})
         elif kind == "action":
@@ -231,6 +243,7 @@ const TYPE_LABEL = {offer_service: "Offer service", request_service: "Request se
 const color = t => `var(--s${TYPES.indexOf(t) + 1})`;
 const steps = DATA.steps, N = steps.length;
 const agents = DATA.agents, byId = Object.fromEntries(agents.map(a => [a.id, a]));
+byId._cash = {id: "_cash", name: "Mainland cash", trade: "cash brought into town from outside", role: "external", goals: ""};
 const $ = id => document.getElementById(id);
 const money = c => (c < 0 ? "-$" : "$") + (Math.abs(c) / 100).toLocaleString(undefined, {minimumFractionDigits: 0, maximumFractionDigits: 2});
 const clock = iso => { const d = new Date(iso); return d.toUTCString().slice(0, 3) + " " + d.toISOString().slice(11, 16); };
@@ -247,6 +260,7 @@ agents.forEach((a, k) => {
 });
 pos._board = {x: CX - 70, y: CY, ang: 0, special: "Town board"};
 pos._bank = {x: CX + 70, y: CY, ang: 0, special: "Harbor Mutual"};
+pos._cash = {x: CX, y: CY + 60, ang: 0, special: "Mainland cash"};
 const maxStart = Math.max(...agents.map(a => a.start));
 const radius = bal => 9 + 15 * Math.sqrt(Math.max(bal, 0) / maxStart);
 
@@ -262,7 +276,7 @@ const edgeLayer = el("g", {});
 const nodeLayer = el("g", {});
 const labelLayer = el("g", {});
 
-for (const key of ["_board", "_bank"]) {
+for (const key of ["_board", "_bank", "_cash"]) {
   const p = pos[key];
   el("rect", {x: p.x - 54, y: p.y - 17, width: 108, height: 34, rx: 8, fill: "var(--surface-2)", stroke: "var(--node-stroke)"}, nodeLayer);
   const t = el("text", {x: p.x, y: p.y + 4, "text-anchor": "middle", class: "nsub"}, nodeLayer); t.textContent = p.special;
@@ -356,7 +370,7 @@ function renderStats() {
     for (const e of st.events) if (e.k === "payment") { pays[e.decision] = (pays[e.decision] || 0) + 1; if (e.decision === "APPROVED") vol += e.amount; }
   }
   const s = steps[cur - 1];
-  const tiles = [["Sim time", s ? clock(s.t) : "Thu 06:00"], ["Actions", `${cur} / ${N}`], ["Jobs agreed", jobs],
+  const tiles = [["Sim time", s ? clock(s.t) : "Thu 06:00"], ["Steps", `${cur} / ${N}`], ["Jobs agreed", jobs],
     ["Paid (approved)", pays.APPROVED], ["Held", pays.HELD], ["Rejected", pays.REJECTED], ["Money moved", money(vol)],
     ["Disputes", disputes], ["Failed actions", failed]];
   $("stats").innerHTML = tiles.map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
@@ -368,7 +382,7 @@ function statusHtml(dec) {
   const icon = dec === "APPROVED" ? "✓" : dec === "HELD" ? "⏸" : "✕";
   return `<span class="status ${cls}">${icon} ${dec}</span>`;
 }
-function who(id) { return id === "_board" ? "the town board" : id === "_bank" ? "Harbor Mutual" : (byId[id] ? `${byId[id].name}` : id || "—"); }
+function who(id) { return id === "_board" ? "the town board" : id === "_bank" ? "Harbor Mutual" : id === "cash" ? "Mainland cash" : (byId[id] ? `${byId[id].name}` : id || "—"); }
 function evHtml(e) {
   if (e.k === "payment") {
     const g = truth ? ` <span class="gt">[${e.scheme || e.label}${e.fault ? "" : ""}]</span>` : "";
@@ -399,7 +413,8 @@ function renderDetail() {
   const other = s.events.filter(e => !pays.includes(e));
   $("detail").innerHTML = `
     <div class="head"><span class="who">${esc(a.name)}</span><span class="chip"><i style="background:${color(s.type)}"></i>${TYPE_LABEL[s.type]}</span>
-      <span class="sub">#${s.i} · ${clock(s.t)}</span>${s.ok ? "" : `<span class="fail">FAILED</span>`}</div>
+      <span class="sub">#${s.i} · ${clock(s.t)}</span>${s.ok ? "" : `<span class="fail">FAILED</span>`}
+      ${s.crime && truth ? `<span class="gt">laundering: ${esc(s.pattern)} (${esc(s.ref)})</span>` : ""}</div>
     <div class="sub">${esc(a.trade)}${truth && a.role !== "honest" ? ` · <span class="gt">${a.role}</span>` : ""}</div>
     ${memo ? `<div class="memo">“${esc(memo)}”</div>` : ""}
     <div class="kv">${rows.map(([k, v]) => `<span>${k}</span><b>${v}</b>`).join("")}</div>
@@ -417,13 +432,15 @@ const rowEls = steps.map(s => {
     <div class="txt"><div class="line1"><b>${esc(byId[s.agent].name.split(" ")[0])}</b>
     <span class="chip"><i style="background:${color(s.type)}"></i>${TYPE_LABEL[s.type]}</span>
     ${s.target ? `<span class="sub">→ ${esc(who(s.target).split(" ")[0])}</span>` : ""}
-    ${s.amount ? `<span>${money(s.amount)}</span>` : ""}${s.ok ? "" : `<span class="fail">FAILED</span>`}</div>
+    ${s.amount ? `<span>${money(s.amount)}</span>` : ""}${s.ok ? "" : `<span class="fail">FAILED</span>`}
+    ${s.crime ? `<span class="gt crimetag">${esc(s.pattern)}</span>` : ""}</div>
     <div class="line2">${esc(line2)}</div></div>`;
   r.addEventListener("click", () => { stop(); cur = s.i; render(); });
   feed.appendChild(r);
   return r;
 });
 function renderFeedState() {
+  document.querySelectorAll(".crimetag").forEach(e => e.style.display = truth ? "" : "none");
   rowEls.forEach((r, k) => {
     const s = steps[k];
     r.classList.toggle("cur", k === cur - 1);

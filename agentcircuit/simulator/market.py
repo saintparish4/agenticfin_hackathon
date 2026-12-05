@@ -108,6 +108,16 @@ class Market:
             raise ActionError("offer_service needs `service`")
         if not price_cents or price_cents <= 0:
             raise ActionError("offer_service needs a positive `amount_cents` price")
+        if target is not None:  # no spamming: three direct pitches a day, one per person per 12 hours
+            today = [o for o in self.offers.values() if o.provider == provider and o.target is not None
+                     and o.posted_at.date() == now.date()]
+            if len(today) >= 3:
+                raise ActionError("you have already pitched 3 people today; wait for replies or post on the board")
+            recent = [o for o in self.offers.values() if o.provider == provider and o.target == target
+                      and now - o.posted_at < timedelta(hours=12)]
+            if recent:
+                raise ActionError(f"you already pitched {target} at {recent[-1].posted_at:%a %H:%M} ({recent[-1].offer_id}); "
+                                  "wait for their reply")
         # Replace an older public offer with the same wording rather than stacking duplicates.
         if target is None:
             for o in self.offers.values():
@@ -129,8 +139,8 @@ class Market:
             raise ActionError("you cannot request a service from yourself")
         if not service:
             raise ActionError("request_service needs `service`")
-        if not amount_cents or amount_cents <= 0:
-            raise ActionError("request_service needs a positive `amount_cents`")
+        if amount_cents is None or amount_cents < 0:
+            raise ActionError("request_service needs `amount_cents` (0 = asking a favour / asking for a quote)")
         dupes = [r for r in self.requests.values()
                  if r.buyer == buyer and r.provider == provider and r.status == "open"]
         if len(dupes) >= 2:
@@ -140,6 +150,10 @@ class Market:
         return req
 
     def get_request(self, rid: Optional[str]) -> ServiceRequest:
+        if rid and rid in self.offers:
+            replies = [r.request_id for r in self.requests.values() if r.offer_id == rid and r.status == "open"]
+            hint = f"accept the request instead: {', '.join(replies)}" if replies else "nobody has requested it yet"
+            raise ActionError(f"{rid} is an offer, not a request; {hint}")
         if not rid or rid not in self.requests:
             raise ActionError(f"unknown request {rid!r}")
         return self.requests[rid]
@@ -155,7 +169,7 @@ class Market:
         if len(active) >= capacity:
             raise ActionError(f"you are at capacity ({capacity} jobs in progress: "
                               f"{', '.join(j.job_id for j in active)}); deliver or decline first")
-        price = price_cents if price_cents and price_cents > 0 else req.amount_cents
+        price = price_cents if price_cents is not None and price_cents >= 0 else req.amount_cents
         hrs = max(1, min(int(hours or 2), 48))
         job = Job(self._id("J"), rid, req.buyer, provider, req.service, price,
                   terms or req.terms or "on_delivery", now, now + timedelta(hours=hrs), req.need_id)

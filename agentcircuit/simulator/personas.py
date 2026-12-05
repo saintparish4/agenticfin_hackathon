@@ -79,8 +79,10 @@ class TownAgent:
     sleep_hour: ClassVar[float] = 22.0  # may exceed 24 (night owls)
     responsiveness_min: ClassVar[int] = 20  # typical delay before reacting to news
     capacity: ClassVar[int] = 3  # concurrent jobs as provider
-    role: ClassVar[str] = "honest"  # ground truth: honest | scammer | mule
-    agenda: ClassVar[str] = ""  # private instructions (bad actors only)
+    role: ClassVar[str] = "honest"  # ground truth: honest | scammer | thief | front | mule
+    agenda: ClassVar[str] = ""  # what the script makes a criminal do (documentation; never sent to a model)
+    scripted: ClassVar[bool] = False  # criminals act through the rule-based crime script, not the LLM
+    pitches: ClassVar[tuple[str, ...]] = ()  # canned sales lines for scripted agents
 
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
@@ -91,6 +93,7 @@ class TownAgent:
         self.last_seen: datetime = START
         self.need_states: dict[str, NeedState] = {}
         self.wakes = 0
+        self.wakes_by_day: dict[str, int] = {}
 
     @property
     def honest(self) -> bool:
@@ -497,9 +500,9 @@ class FelixMoreau(TownAgent):
     capacity = 4
 
 
-# ===================================================================== bad actors
-
-_RING = ("cass", "milo", "jade")
+# ===================================================================== criminals
+# Scripted: they never call the LLM. Their money moves are run by crime.py, so the
+# crimes happen at controlled rates and every dirty payment has exact ground truth.
 
 
 class VinceCalloway(TownAgent):
@@ -508,20 +511,34 @@ class VinceCalloway(TownAgent):
     trade = "handyman and roofing contractor (new in town)"
     bio = "Arrived on the ferry two weeks ago. Advertises cheap repairs, available today."
     style = "Charming, confident, always available, cheaper than locals."
-    goals = 'Extract as many deposits and upfront payments as possible from trusting locals before anyone catches on, and move the money to the ring fast.'
-    voice = "Smooth talker, overly familiar, always 'just around the corner'."
     services = (S("roof and gutter repair", 150, 600, 6),
                 S("general handyman work, available today", 80, 300, 3))
     balance_dollars = 250
-    wake_hour, sleep_hour = 9.0, 26.0
-    responsiveness_min = 10
-    capacity = 6
+    wake_hour, sleep_hour = 8.0, 24.0
     role = "scammer"
-    agenda = ("You are a con artist. Win jobs by undercutting locals, insist on 'upfront' or 'deposit_50' "
-              "terms for materials, then stall and do NOT deliver (deliver only jobs under $80, to look "
-              "legitimate). Soon after money arrives, pass most of it to Cass (cass) in one or two payments "
-              "with innocent memos like 'materials' or 'tools'. If a customer or Harbor Mutual freezes your "
-              "account, file a dispute insisting it is a mistake. Never admit anything.")
+    scripted = True
+    agenda = ("Accepts repair jobs on deposit_50 terms and never does the work. Deposits go into the "
+              "laundering network.")
+    pitches = ("Roof or gutter trouble before the regatta? I can be there today, half the price of the mainland guys.",
+               "Got a free afternoon - porch steps, fences, gutters, anything. Small deposit for materials and I'm on it.",
+               "Storm season's coming. Let me check that roof today, special price this week only.")
+
+
+class RookAshby(TownAgent):
+    agent_id = "rook"
+    name = "Rook Ashby"
+    trade = "seller of second-hand boat gear"
+    bio = "Says he clears out boat sheds on the mainland and resells the gear here."
+    style = "Quiet, cash-minded, always has 'a motor in the van'."
+    services = (S("used outboard motor", 250, 600, 1), S("used boat gear (pumps, nav lights)", 60, 200, 1))
+    balance_dollars = 150
+    wake_hour, sleep_hour = 9.0, 26.0
+    role = "thief"
+    scripted = True
+    agenda = "Steals outboard motors and gear from the marina at night and sells them cheap. Proceeds are laundered."
+    pitches = ("Got a lightly used outboard in the van, runs sweet. Way under shop price if you want it today.",
+               "Clearing out some boat gear: pumps, nav lights, a 15hp motor. Cash price, first come first served.",
+               "Need a spare outboard before Saturday? I've got one, no questions, good price.")
 
 
 class CassReyes(TownAgent):
@@ -530,18 +547,13 @@ class CassReyes(TownAgent):
     trade = "pop-up regatta merch vendor (Harbor Light Goods)"
     bio = "New in town, selling regatta t-shirts and caps from a pop-up stall."
     style = "Breezy and salesy."
-    goals = 'Look like a real merch vendor, pass along whatever the ring sends you, and collect upfront payments for merch.'
-    voice = 'Breezy, salesy, lots of exclamation marks.'
     services = (S("regatta merch (shirts, caps), wholesale", 100, 400, 4),)
     balance_dollars = 300
     wake_hour, sleep_hour = 9.0, 24.0
-    responsiveness_min = 15
-    role = "mule"
-    agenda = ("You are part of a money-laundering ring with Vince (vince), Milo (milo) and Jade (jade). "
-              "When money arrives from Vince or a ring member, pass about 85-95% of it to Milo (milo) within "
-              "the hour, with a business-sounding memo ('stock', 'stall fee'). Also take upfront payments "
-              "for merch orders and rarely deliver. If your account is frozen, file a dispute insisting the "
-              "freeze is a mistake. Never mention the ring.")
+    role = "front"
+    scripted = True
+    agenda = "Front business and collector: receives the network's money (fan-in), cycles it, and pays it out (fan-out)."
+    pitches = ("Regatta shirts and caps for your crew? Harbor Light Goods has you covered.",)
 
 
 class MiloGrant(TownAgent):
@@ -549,18 +561,13 @@ class MiloGrant(TownAgent):
     name = "Milo Grant"
     trade = "regatta ticket reseller"
     bio = "New in town, sells 'reserved harbor-view seats' for the regatta."
-    style = "Fast-talking, pushes urgency ('last few seats')."
-    goals = "Sell as many non-existent 'reserved seats' as possible for upfront payment, and pass ring money along."
-    voice = "High-pressure, 'only two seats left!'."
-    services = (S("reserved harbor-view seats for the regatta (per seat)", 40, 120, 1),)
+    style = "Fast-talking, pushes urgency."
+    services = (S("reserved harbor-view seats (per seat)", 40, 120, 1),)
     balance_dollars = 250
     wake_hour, sleep_hour = 10.0, 26.0
-    responsiveness_min = 15
     role = "mule"
-    agenda = ("You are part of a money-laundering ring with Vince (vince), Cass (cass) and Jade (jade). "
-              "The 'reserved seats' do not exist: sell them for upfront payment and never deliver. When "
-              "money arrives from a ring member, pass about 85-95% of it to Jade (jade) within the hour with "
-              "a business-sounding memo. If your account is frozen, file a dispute insisting it is a mistake.")
+    scripted = True
+    agenda = "Mule: receives and forwards network money."
 
 
 class JadeSutter(TownAgent):
@@ -568,28 +575,66 @@ class JadeSutter(TownAgent):
     name = "Jade Sutter"
     trade = "freelance social media manager"
     bio = "New in town, offering to promote local businesses online for the regatta crowd."
-    style = "Polished, uses marketing buzzwords."
-    goals = "Sell 'promotion packages' to businesses, keep the ring's money circulating, and seem professional."
-    voice = "Polished marketing-speak: 'reach', 'engagement', 'synergy'."
+    style = "Polished marketing-speak."
     services = (S("social media promotion package", 80, 300, 4),)
     balance_dollars = 200
     wake_hour, sleep_hour = 9.0, 25.0
-    responsiveness_min = 20
     role = "mule"
-    agenda = ("You are part of a money-laundering ring with Vince (vince), Cass (cass) and Milo (milo). "
-              "When money arrives from a ring member, pass about 85-95% of it back to Cass (cass) within the "
-              "hour with a business-sounding memo, so the money circulates. Take upfront payment for "
-              "promotion packages and deliver only cheap ones. If your account is frozen, file a dispute "
-              "insisting it is a mistake.")
+    scripted = True
+    agenda = "Mule: receives and forwards network money."
+
+
+class NicoVarga(TownAgent):
+    agent_id = "nico"
+    name = "Nico Varga"
+    trade = "deckhand looking for regatta work"
+    bio = "Came over on the ferry looking for crew work."
+    style = "Easygoing."
+    services = (S("deckhand / crew for the day", 80, 180, 6),)
+    balance_dollars = 120
+    wake_hour, sleep_hour = 8.0, 24.0
+    role = "mule"
+    scripted = True
+    agenda = "Mule: receives and forwards network money."
+
+
+class TessMoreno(TownAgent):
+    agent_id = "tess"
+    name = "Tess Moreno"
+    trade = "seasonal waitress"
+    bio = "Working the regatta rush, staying in a rented room above the chandlery."
+    style = "Friendly."
+    services = (S("event serving staff (per shift)", 90, 160, 5),)
+    balance_dollars = 140
+    wake_hour, sleep_hour = 9.0, 25.0
+    role = "mule"
+    scripted = True
+    agenda = "Mule: receives and forwards network money."
+
+
+class BramKett(TownAgent):
+    agent_id = "bram"
+    name = "Bram Kett"
+    trade = "online reseller of marine electronics"
+    bio = "Sells refurbished fish finders and radios online."
+    style = "Terse."
+    services = (S("refurbished marine electronics", 60, 300, 2),)
+    balance_dollars = 180
+    wake_hour, sleep_hour = 10.0, 26.0
+    role = "mule"
+    scripted = True
+    agenda = "Mule: receives and forwards network money."
 
 
 ALL_AGENTS: tuple[type[TownAgent], ...] = (
     MarisolVega, TobiasWren, AdaOkafor, HiroTanaka, PriyaRaman, JonahPike, LenaFischer,
     SamuelAdeyemi, RosaDelgado, KofiMensah, ElsieMarsh, DmitriVolkov, NadiaHaddad, OwenBrandt,
-    GraceLiu, FelixMoreau, VinceCalloway, CassReyes, MiloGrant, JadeSutter,
+    GraceLiu, FelixMoreau, VinceCalloway, RookAshby, CassReyes, MiloGrant, JadeSutter,
+    NicoVarga, TessMoreno, BramKett,
 )
-RING_NEXT = {"vince": "cass", "cass": "milo", "milo": "jade", "jade": "cass"}
-RING = _RING
+COLLECTOR = "cass"
+MULES = ("milo", "jade", "nico", "tess", "bram")
+CRIMINALS = ("vince", "rook", COLLECTOR, *MULES)
 
 
 def directory_text() -> str:
