@@ -33,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 log = logging.getLogger("obs")
 
-Component = Literal["simulator", "risk", "graph", "dispute", "qwen", "gemini", "llm", "obs"]
+Component = Literal["simulator", "risk", "graph", "dispute", "qwen", "gemini", "llm", "investigator", "obs"]
 Kind = Literal[
     "run_start", "run_end", "tx_sent", "tx_received", "check", "cycle_detected",
     "freeze", "unfreeze", "tx_decision", "llm_call", "validation", "dispute_decision", "step", "obs_error",

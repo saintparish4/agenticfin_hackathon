@@ -19,9 +19,12 @@ Rules this file keeps:
   goes red. Add the word to COMPONENT or DECISION; do not guess a default.
 - convert() is pure, so it is tested without a run directory.
 
-Timing. Upstream never fills start_ns/end_ns; the only clock is the wall
-clock recorded_at_ns. So every event is a moment, except tx_decision, which
-spans transaction.received to risk.decision: the time the risk service took.
+Timing. An event that carries start_ns/end_ns (a risk decision, a model call,
+a tool call) becomes a span of that measured length, ending at its wall-clock
+recorded_at_ns. Every other event is a moment. A model call is given the
+component "llm", so its time is reported apart from the investigator's.
+A risk decision from an older log with no timing spans transaction.received
+to risk.decision instead.
 
 Balances. Opening and closing balances are not in the shared log. They are
 read from summary.json when it exists, so "money conserved" is PENDING while
@@ -38,7 +41,8 @@ import time
 import obs
 
 COMPONENT = {"simulator": "simulator", "risk_payment": "risk", "risk_worker": "risk",
-             "risk_investigator": "risk", "dispute_stub": "dispute"}
+             "risk_investigator": "investigator", "dspy_risk_investigator": "investigator",
+             "dispute_stub": "dispute"}
 DECISION = {"APPROVED": "approve", "REJECTED": "reject", "HELD": "hold"}
 
 
@@ -80,6 +84,11 @@ def convert(rows: list[dict], final: bool, state: dict) -> tuple[list[dict], int
              "rule": r.get("rule_id"), "reason": r.get("reason") or r.get("reason_code"),
              "attempt": r.get("attempt"), "t_start_ns": t, "t_end_ns": t,
              "attrs": {"event_type": what, "data": data}}
+        timed = r.get("start_ns") is not None and r.get("end_ns") is not None
+        if timed:
+            f["t_start_ns"] = t - max(0, r["end_ns"] - r["start_ns"])
+        if what == "investigation.node" and data.get("node") == "model":
+            f["component"] = "llm"
         cycle: list[str] = []
         if what == "transaction.sent":
             state["accounts"].update(zip(r.get("agent_ids") or [], (r["sender_id"], r["receiver_id"])))
@@ -98,7 +107,8 @@ def convert(rows: list[dict], final: bool, state: dict) -> tuple[list[dict], int
             f.update(kind="tx_decision", decision=DECISION.get(r["decision"], r["decision"]),
                      rule=r.get("rule_id") or r.get("reason_code"))
             if what == "risk.decision":
-                f["t_start_ns"] = min(t, state["received_at"].get(tx, t))
+                if not timed:
+                    f["t_start_ns"] = min(t, state["received_at"].get(tx, t))
                 cycle = data.get("cycle_account_ids") or []
         elif what in ("account.restricted", "account.recovered"):
             f.update(kind="freeze" if what == "account.restricted" else "unfreeze", agents=r.get("agent_ids") or [])

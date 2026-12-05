@@ -198,3 +198,30 @@ def test_the_gateway_logs_the_payment_behind_a_restriction_and_still_works_witho
                                  payment_id="pay-123")
         service.restrict_account(run_id="run-1", account_id="b", reason="x", evidence_ids=[], caller=reviewer)
     assert [e["transaction_id"] for e in log if e["event_type"] == "account.restricted"] == ["pay-123", None]
+
+
+def test_measured_start_and_end_become_spans_and_model_time_is_reported_apart(tmp_path):
+    rows = run_rows()
+    rows[10].update(start_ns=500, end_ns=500 + NS // 2)  # p3's risk.decision: measured, so it wins over received
+    rows[12].update(start_ns=10, end_ns=10 + 3 * NS)  # a tool call
+    rows.insert(12, row(13, "investigation.node", "COMPLETED", "p3", 39, "risk_investigator",
+                        data={"node": "model"}, start_ns=7, end_ns=7 + 4 * NS))
+    for seq, r in enumerate(rows, start=1):
+        r["seq"] = seq
+    _, events = write(tmp_path, convert(rows, True, new_state())[0])
+    lat = metrics.headline(events)["latency_ns"]
+    assert lat["llm"] == {"n": 1, "p50": 4 * NS, "p95": 4 * NS, "p99": 4 * NS}
+    assert lat["investigator"]["p50"] == 3 * NS
+    assert lat["risk"] == {"n": 3, "p50": 2 * NS, "p95": 2 * NS, "p99": 2 * NS}  # two unmeasured, one 0.5 s
+    held = next(e for e in events if e.kind == "tx_decision" and e.tx_id == "p3")
+    assert held.t_end_ns - held.t_start_ns == NS // 2 and held.t_end_ns == 33 * NS
+
+
+def test_the_gateway_and_investigator_log_how_long_their_work_took(service, admin, clock, events):
+    from conftest import RUN, open_accounts, pay
+
+    open_accounts(service, admin, ["a", "b"])
+    pay(service, clock, "a", "b", 100)
+    (decision,) = [e for e in events if e["event_type"] == "risk.decision"]
+    assert decision["run_id"] == RUN and 0 < decision["end_ns"] - decision["start_ns"] < NS
+    assert all(e["start_ns"] is None for e in events if e["event_type"] != "risk.decision")
