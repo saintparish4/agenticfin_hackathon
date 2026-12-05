@@ -1,0 +1,6 @@
+# Shared by the whole team: add your own packages below, one per line.
+pydantic
+streamlit
+plotly
+networkx
+pytest
