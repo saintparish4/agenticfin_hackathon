@@ -1,5 +1,6 @@
 """The pages themselves: green on a clean run, red on a faulty one, and identical for live and recorded."""
 
+import os
 import shutil
 
 import pytest
@@ -26,6 +27,17 @@ def test_clean_run_renders_green_with_no_exception(clean_run, tmp_path, monkeypa
     at = open_dashboard(tmp_path, monkeypatch)
     assert not at.exception and not at.error
     assert at.success[0].value == "All 7 checks pass"
+
+
+def test_a_new_tab_opens_on_the_newest_run_unless_one_is_named(clean_run, tmp_path, monkeypatch):
+    for age, name in enumerate(("newest.jsonl", "older.obs.jsonl")):
+        shutil.copy(clean_run[0], tmp_path / name)
+        os.utime(tmp_path / name, (1_000_000 - age, 1_000_000 - age))
+    assert open_dashboard(tmp_path, monkeypatch).sidebar.selectbox[0].value.endswith("newest.jsonl")
+    monkeypatch.setenv("OBS_OPEN_RUN", "older")
+    assert open_dashboard(tmp_path, monkeypatch).sidebar.selectbox[0].value.endswith("older.obs.jsonl")
+    monkeypatch.setenv("OBS_OPEN_RUN", "not-a-run")
+    assert open_dashboard(tmp_path, monkeypatch).sidebar.selectbox[0].value.endswith("newest.jsonl")
 
 
 @pytest.mark.parametrize("fault", ["dup_decision", "leak_money", "approve_after_freeze"])

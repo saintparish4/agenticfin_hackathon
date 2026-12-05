@@ -61,6 +61,7 @@ from obs.events import Event, Tail
 RUNS = os.environ.get("OBS_RUNS_DIR", "runs")
 STALL_S = float(os.environ.get("OBS_STALL_S", "60"))  # a live run's agents can think for half a minute
 FOLLOW_S = float(os.environ.get("OBS_FOLLOW_S", "1"))  # how often an open tab asks whether the log grew
+OPEN_RUN = os.environ.get("OBS_OPEN_RUN", "")  # the run id a new tab opens on; unset, it is the newest log
 STATUS = {True: "PASS", False: "FAIL", None: "PENDING"}
 LIMIT = {True: "HELD", False: "BROKEN", None: "not judged yet"}
 LOST = {"not received", "undecided", "dispute undecided"}  # flow stages nothing should end in
@@ -97,7 +98,8 @@ if not files:
     show_silent_runs()
     st.stop()
 shown = st.session_state.get("path")  # stay on the run being shown when the pipeline starts a newer one
-path = st.sidebar.selectbox("Run log", files, index=files.index(shown) if shown in files else 0)
+opens = next((f for f in files if os.path.basename(town.run_dir(f)) == OPEN_RUN), files[0])
+path = st.sidebar.selectbox("Run log", files, index=files.index(shown if shown in files else opens))
 follow = st.sidebar.toggle(f"Follow file ({FOLLOW_S:g} s)", value=True, help="Turn off while inspecting a trace.")
 dark = getattr(st.context.theme, "type", None) == "dark"
 BLUE, ORANGE, AQUA = ("#338ced", "#e76624", "#00a888") if dark else ("#257de0", "#f47230", "#00b894")
