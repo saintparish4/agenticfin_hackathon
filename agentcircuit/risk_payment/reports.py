@@ -56,8 +56,12 @@ class ReportValidation:
 def validate_report(raw: Optional[str], issued: dict[str, Evidence]) -> ReportValidation:
     if not raw:
         return ReportValidation(None, ["report is empty"])
+    text = raw.strip()
+    if text.startswith("```") and text.endswith("```"):  # a single fenced block
+        text = text[3:-3]
+        text = text[4:] if text.startswith("json") else text
     try:
-        data = json.loads(raw)
+        data = json.loads(text)
     except json.JSONDecodeError:
         return ReportValidation(None, ["report is not valid JSON"])
     try:
