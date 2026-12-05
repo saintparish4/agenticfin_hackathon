@@ -1,0 +1,387 @@
+"""Simple local UI for the AgentCircuit risk demo.
+
+    python scripts/ui.py            # then open http://127.0.0.1:8842
+
+The page reads the audit log (JSONL). Refreshing never calls the pipeline or a model.
+
+Backend: if MONGODB_URI and MONGODB_TEST_DATABASE are set, "Run demo" runs
+scripts/demo.py --mongo --keep, and the Database tab reads that one demo run LIVE
+from MongoDB (read-only, scoped to the demo run recorded in <log>.run.json).
+Without them it falls back to the in-memory demo and shows its end-of-run snapshot,
+and the page says so. Use --memory to force the in-memory demo.
+
+It binds to 127.0.0.1 only and has no authentication, so it is for local use.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from agentcircuit.shared.observability import read_events  # noqa: E402
+
+LOG = ROOT / "demo_events.jsonl"
+_run_lock = threading.Lock()
+FORCE_MEMORY = False
+_mongo_repo = None
+_mongo_lock = threading.Lock()
+
+
+def mongo_configured() -> bool:
+    test_db = os.environ.get("MONGODB_TEST_DATABASE", "")
+    return bool(not FORCE_MEMORY and os.environ.get("MONGODB_URI") and test_db
+                and test_db != os.environ.get("MONGODB_DATABASE"))
+
+
+def get_mongo_repo():
+    """One read-only-by-use connection to the TEST database, created on first use."""
+    global _mongo_repo
+    with _mongo_lock:
+        if _mongo_repo is None:
+            from agentcircuit.shared.database import (
+                _mongo_uri, check_topology, create_mongo_client,
+            )
+            from agentcircuit.shared.repository import MongoRepository
+
+            # Built directly so this process's environment is never modified.
+            client = create_mongo_client(_mongo_uri())
+            check_topology(client)
+            _mongo_repo = MongoRepository(client, os.environ["MONGODB_TEST_DATABASE"])
+        return _mongo_repo
+
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentCircuit risk demo</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1c2430; --mute:#667085; --line:#e4e7ec;
+          --ok:#067647; --okbg:#ecfdf3; --bad:#b42318; --badbg:#fef3f2; --hold:#b54708; --holdbg:#fffaeb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14181f; --card:#1c2230; --ink:#e8ecf3; --mute:#9aa4b5; --line:#2b3345;
+            --ok:#6ce9a6; --okbg:#10291d; --bad:#fda29b; --badbg:#2e1513; --hold:#fec84b; --holdbg:#2b2110; } }
+  * { box-sizing:border-box }
+  body { margin:0; font:14px/1.45 system-ui,sans-serif; background:var(--bg); color:var(--ink) }
+  header { display:flex; gap:12px; align-items:center; padding:14px 20px; border-bottom:1px solid var(--line);
+           background:var(--card); position:sticky; top:0 }
+  h1 { font-size:16px; margin:0; flex:1 }
+  button { font:inherit; padding:7px 14px; border-radius:8px; border:1px solid var(--line);
+           background:var(--ink); color:var(--card); cursor:pointer }
+  button.ghost { background:transparent; color:var(--ink) }
+  button:disabled { opacity:.5; cursor:wait }
+  main { max-width:1100px; margin:0 auto; padding:18px 20px 40px; display:grid; gap:16px }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px }
+  .card h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--mute); margin:0 0 10px }
+  .checks { display:flex; flex-wrap:wrap; gap:8px }
+  .pill { padding:4px 10px; border-radius:999px; font-size:13px; border:1px solid transparent }
+  .pass { color:var(--ok); background:var(--okbg) } .fail { color:var(--bad); background:var(--badbg) }
+  .stats { display:flex; gap:10px; flex-wrap:wrap }
+  .stat { flex:1; min-width:120px; padding:10px 12px; border:1px solid var(--line); border-radius:10px }
+  .stat b { display:block; font-size:22px }
+  table { width:100%; border-collapse:collapse }
+  th { text-align:left; color:var(--mute); font-weight:500; font-size:12px; padding:6px 8px; border-bottom:1px solid var(--line) }
+  td { padding:8px; border-bottom:1px solid var(--line); vertical-align:top }
+  tr.row { cursor:pointer } tr.row:hover td { background:var(--bg) } tr.sel td { background:var(--bg) }
+  .tag { padding:2px 8px; border-radius:6px; font-size:12px; font-weight:600 }
+  .APPROVED { color:var(--ok); background:var(--okbg) } .REJECTED { color:var(--bad); background:var(--badbg) }
+  .HELD { color:var(--hold); background:var(--holdbg) }
+  .mono { font-family:ui-monospace,monospace; font-size:12px } .mute { color:var(--mute) }
+  .num { text-align:right; font-variant-numeric:tabular-nums }
+  .trace li { margin:0 0 6px } .trace { padding-left:18px; margin:0 }
+  .empty { color:var(--mute); padding:18px 0; text-align:center }
+  #msg { color:var(--mute); font-size:13px }
+  [hidden] { display:none !important }
+  nav { display:flex; gap:6px }
+  .colls { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 }
+  button.coll { background:transparent; color:var(--ink); padding:4px 10px; font-size:13px }
+  button.coll.on { background:var(--ink); color:var(--card) }
+</style></head>
+<body>
+<header>
+  <h1>AgentCircuit risk demo</h1>
+  <nav><button id="tab-pay">Payments</button><button class="ghost" id="tab-db">Database</button></nav>
+  <span id="msg"></span>
+  <button class="ghost" id="refresh">Refresh</button>
+  <button id="run">Run demo</button>
+</header>
+<main id="view-pay">
+  <section class="card"><h2>Checks recomputed from the log</h2><div class="checks" id="checks"></div></section>
+  <section class="card"><h2>Overview</h2><div class="stats" id="stats"></div></section>
+  <section class="card"><h2>Payments (click one for its trace)</h2><div id="txs"></div></section>
+  <section class="card"><h2>Trace</h2><div id="trace" class="empty">Select a payment.</div></section>
+</main>
+<main id="view-db" hidden>
+  <section class="card"><h2>Database (read-only)</h2><div id="dbview" class="empty">Loading...</div></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const money = c => c == null ? "" : "$" + (c / 100).toLocaleString(undefined, {minimumFractionDigits: 2});
+function el(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k === "class" ? e.className = v : e[k] = v;
+  for (const k of kids) e.append(k);
+  return e;
+}
+let selected = null;
+
+async function load() {
+  const res = await fetch("/api/state"); const s = await res.json();
+  $("checks").replaceChildren(...(s.checks.length ? s.checks.map(c =>
+    el("span", {class: "pill " + (c.ok ? "pass" : "fail"), textContent: (c.ok ? "PASS  " : "FAIL  ") + c.name}))
+    : [el("span", {class: "mute", textContent: "No events yet. Click Run demo."})]));
+  $("stats").replaceChildren(...s.stats.map(x =>
+    el("div", {class: "stat"}, el("b", {textContent: x.value}), el("span", {class: "mute", textContent: x.label}))));
+  if (!s.transactions.length) { $("txs").replaceChildren(el("div", {class: "empty", textContent: "No payments recorded."})); return; }
+  const head = el("tr", {}, ...["Payment", "From", "To", "Amount", "Outcome", "Rule", "Why"].map(h =>
+    el("th", {textContent: h, className: h === "Amount" ? "num" : ""})));
+  const rows = s.transactions.map(t => {
+    const tr = el("tr", {class: "row" + (t.id === selected ? " sel" : "")},
+      el("td", {class: "mono", textContent: t.id.slice(0, 12)}),
+      el("td", {textContent: t.sender}), el("td", {textContent: t.receiver}),
+      el("td", {class: "num", textContent: money(t.amount_cents)}),
+      el("td", {}, el("span", {class: "tag " + t.final, textContent: t.final}),
+         t.final !== t.initial ? el("span", {class: "mute", textContent: "  (was " + t.initial + ")"}) : ""),
+      el("td", {class: "mono", textContent: t.rule || ""}),
+      el("td", {class: "mute", textContent: t.reasons.join(", ")}));
+    tr.onclick = () => { selected = t.id; load(); showTrace(t.id); };
+    return tr;
+  });
+  $("txs").replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows)));
+  if (selected) showTrace(selected);
+}
+
+async function showTrace(id) {
+  const res = await fetch("/api/trace?transaction_id=" + encodeURIComponent(id)); const t = await res.json();
+  $("trace").className = "";
+  $("trace").replaceChildren(el("ol", {class: "trace"}, ...t.events.map(e =>
+    el("li", {}, el("b", {textContent: e.event_type}), "  ",
+       el("span", {class: "tag " + (["APPROVED","REJECTED","HELD"].includes(e.decision) ? e.decision : ""), textContent: e.decision}),
+       el("span", {class: "mute", textContent: "  " + e.reason_code + (e.rule_id ? "  " + e.rule_id : "") +
+         (e.attempt ? "  attempt " + e.attempt : "") + (e.reason ? " : " + e.reason : "")})))));
+}
+
+let dbData = null, dbColl = null;
+const cell = v => v === null || v === undefined ? "" : (typeof v === "object" ? JSON.stringify(v) : String(v));
+
+async function loadDb() {
+  const res = await fetch("/api/db"); dbData = await res.json(); renderDb();
+}
+
+function renderDb() {
+  const box = $("dbview");
+  if (!dbData || !dbData.exists) {
+    box.className = "empty";
+    box.replaceChildren(dbData && dbData.error ? dbData.error : "No database data yet. Click Run demo."); return;
+  }
+  box.className = "";
+  const names = Object.keys(dbData.collections);
+  if (!dbColl || !names.includes(dbColl)) dbColl = names[0];
+  const buttons = names.map(n => {
+    const b = el("button", {class: "coll" + (n === dbColl ? " on" : ""), textContent: n + " (" + dbData.collections[n].length + ")"});
+    b.onclick = () => { dbColl = n; renderDb(); };
+    return b;
+  });
+  const docs = dbData.collections[dbColl] || [];
+  const cols = [];
+  for (const d of docs) for (const k of Object.keys(d)) if (!cols.includes(k)) cols.push(k);
+  const head = el("tr", {}, ...cols.map(c => el("th", {textContent: c})));
+  const rows = docs.map(d => el("tr", {}, ...cols.map(c => {
+    const t = cell(d[c]);
+    return el("td", {class: "mono", textContent: t.length > 90 ? t.slice(0, 90) + "..." : t, title: t});
+  })));
+  const source = dbData.live
+    ? "LIVE from MongoDB database " + dbData.database + " | run " + dbData.run_id + " | read-only"
+    : "IN-MEMORY snapshot (not MongoDB) | run " + dbData.run_id + " | taken when the demo finished";
+  box.replaceChildren(
+    el("div", {class: "mute", textContent: source}),
+    el("div", {class: "colls"}, ...buttons),
+    el("div", {style: "overflow:auto"}, el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows))));
+}
+
+function tab(name) {
+  $("view-pay").hidden = name !== "pay"; $("view-db").hidden = name !== "db";
+  $("tab-pay").className = name === "pay" ? "" : "ghost"; $("tab-db").className = name === "db" ? "" : "ghost";
+}
+$("tab-pay").onclick = () => tab("pay"); $("tab-db").onclick = () => tab("db");
+$("refresh").onclick = () => { load(); loadDb(); };
+$("run").onclick = async () => {
+  $("run").disabled = true; $("msg").textContent = "Running demo...";
+  try {
+    const r = await fetch("/api/run", {method: "POST"}); const j = await r.json();
+    $("msg").textContent = j.ok ? "Demo finished (" + j.backend + ")." : "Demo failed: " + j.error;
+    selected = null; $("trace").className = "empty"; $("trace").textContent = "Select a payment.";
+    await load(); await loadDb();
+  } finally { $("run").disabled = false; }
+};
+load(); loadDb();
+</script></body></html>
+"""
+
+
+def build_state(path: Path) -> dict:
+    events = list(read_events(path))
+    txs: dict[str, dict] = {}
+    for e in events:
+        tid = e.get("transaction_id")
+        if not tid:
+            continue
+        if e["event_type"] == "risk.decision":
+            data = e.get("data", {})
+            txs[tid] = {
+                "id": tid, "sender": e.get("sender_id"), "receiver": e.get("receiver_id"),
+                "amount_cents": e.get("amount_cents"), "initial": e["decision"], "final": e["decision"],
+                "rule": e.get("rule_id"), "reasons": data.get("reason_codes", []), "at": e["recorded_at_ns"],
+            }
+        elif e["event_type"] == "risk.resolution" and tid in txs:
+            txs[tid].update(final=e["decision"], rule=e.get("rule_id") or txs[tid]["rule"])
+    rows = sorted(txs.values(), key=lambda t: t["at"])
+
+    terminal: dict[str, int] = {}
+    for e in events:
+        if e.get("terminal"):
+            terminal[e["transaction_id"]] = terminal.get(e["transaction_id"], 0) + 1
+    received = {e["transaction_id"] for e in events if e["event_type"] == "transaction.received"}
+    decided = {e["transaction_id"] for e in events if e["event_type"] == "risk.decision"}
+    held_ids = {t["id"] for t in rows if t["initial"] == "HELD"}
+    transfers = {e["transaction_id"] for e in events if e["event_type"] == "ledger.transfer"}
+    checks = [] if not events else [
+        {"name": "each transaction has at most one final decision", "ok": all(v == 1 for v in terminal.values())},
+        {"name": "every received transaction got a decision", "ok": received == decided},
+        {"name": "held payments moved no money", "ok": not (held_ids & transfers)},
+        {"name": "no held payment was ever approved", "ok": not any(t["final"] == "APPROVED" for t in rows if t["id"] in held_ids)},
+    ]
+    count = lambda s: sum(1 for t in rows if t["final"] == s)  # noqa: E731
+    stats = [
+        {"label": "payments", "value": len(rows)}, {"label": "approved", "value": count("APPROVED")},
+        {"label": "rejected", "value": count("REJECTED")}, {"label": "held", "value": count("HELD")},
+        {"label": "audit events", "value": len(events)},
+    ]
+    return {"checks": checks, "stats": stats, "transactions": rows}
+
+
+def build_trace(path: Path, transaction_id: str) -> dict:
+    events = [e for e in read_events(path) if e.get("transaction_id") == transaction_id]
+    events.sort(key=lambda e: (e["recorded_at_ns"], e["pid"], e["seq"]))
+    keep = ("event_type", "decision", "reason_code", "reason", "rule_id", "attempt")
+    return {"events": [{k: e.get(k) for k in keep} for e in events]}
+
+
+def build_db(path: Path) -> dict:
+    """Live read of the kept demo run from MongoDB when available, else the snapshot."""
+    pointer = Path(str(path) + ".run.json")
+    if mongo_configured() and pointer.exists():
+        try:
+            run = json.loads(pointer.read_text())["run_id"]
+            if not run.startswith("demo-"):  # never read anything but a demo run
+                raise ValueError("not a demo run")
+            repo = get_mongo_repo()
+            from agentcircuit.shared.repository import COLLECTIONS
+
+            cols = {}
+            for coll in sorted(COLLECTIONS):
+                rows = [r["data"] for r in repo._db[coll].find({"simulation_run_id": run}).limit(500)]
+                if rows:
+                    cols[coll] = rows
+            return {"exists": True, "live": True, "backend": "mongodb", "run_id": run,
+                    "database": repo._db.name, "collections": cols}
+        except Exception as exc:  # report, never fall back silently to a different source
+            return {"exists": False, "live": True, "collections": {},
+                    "error": "live MongoDB read failed: " + (getattr(exc, "code", None) or type(exc).__name__)}
+    snap = Path(str(path) + ".db.json")
+    try:
+        data = json.loads(snap.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {"exists": False, "collections": {}}
+    data["exists"] = True
+    data["live"] = False
+    return data
+
+
+def run_demo(path: Path) -> dict:
+    if not _run_lock.acquire(blocking=False):
+        return {"ok": False, "error": "a demo run is already in progress"}
+    try:
+        cmd = [sys.executable, str(ROOT / "scripts" / "demo.py"), "--log", str(path)]
+        if mongo_configured():
+            cmd += ["--mongo", "--keep"]
+        proc = subprocess.run(  # fixed argument list; no request data reaches the command
+            cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=180,
+        )
+        if proc.returncode != 0:
+            return {"ok": False, "error": f"demo exited with code {proc.returncode}"}
+        return {"ok": True, "backend": "mongodb" if mongo_configured() else "memory"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "demo timed out"}
+    finally:
+        _run_lock.release()
+
+
+class Handler(BaseHTTPRequestHandler):
+    log_path = LOG
+
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj: dict, code: int = 200) -> None:
+        self._send(code, json.dumps(obj).encode(), "application/json")
+
+    def do_GET(self) -> None:  # noqa: N802
+        from urllib.parse import parse_qs, urlparse
+
+        url = urlparse(self.path)
+        if url.path == "/":
+            self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+        elif url.path == "/api/state":
+            self._json(build_state(self.log_path))
+        elif url.path == "/api/db":
+            self._json(build_db(self.log_path))
+        elif url.path == "/api/trace":
+            tid = parse_qs(url.query).get("transaction_id", [""])[0]
+            self._json(build_trace(self.log_path, tid))
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/api/run":
+            self._json(run_demo(self.log_path))
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def log_message(self, *args) -> None:  # keep the terminal quiet
+        pass
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8842)
+    ap.add_argument("--log", default=str(LOG))
+    ap.add_argument("--memory", action="store_true", help="force the in-memory demo even if MongoDB is configured")
+    args = ap.parse_args()
+    global FORCE_MEMORY
+    FORCE_MEMORY = args.memory
+    Handler.log_path = Path(args.log)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"AgentCircuit UI on http://127.0.0.1:{args.port}  (log: {Handler.log_path})  Ctrl+C to stop")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
