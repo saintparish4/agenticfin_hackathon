@@ -114,6 +114,7 @@ class Investigator:
         budget: Budget = Budget(),
         clock: Callable[[], datetime],
         wall: Callable[[], float] = time.time,
+        user_description: str = "",
     ) -> None:
         self.repository = repository
         self.model = model
@@ -121,6 +122,7 @@ class Investigator:
         self.budget = budget
         self.clock = clock
         self.wall = wall
+        self.user_description = user_description[:2000]
         self.graph = self._build().compile(checkpointer=checkpointer)
 
     # ------------------------------------------------------------------ helpers
@@ -334,6 +336,9 @@ class Investigator:
         trace_id: Optional[str] = None,
     ) -> InvestigationState:
         """Start, or resume from the last checkpoint if this thread exists."""
+        if self.user_description:
+            context = {**context, "user_description": self.user_description,
+                       "user_description_trust": "UNVERIFIED; use tools to verify all claims"}
         config = self.thread_config(run_id, investigation_id)
         snapshot = self.graph.get_state(config)
         if snapshot and snapshot.values:

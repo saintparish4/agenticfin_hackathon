@@ -121,14 +121,17 @@ PAGE = """<!doctype html>
   .colls { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 }
   button.coll { background:transparent; color:var(--ink); padding:4px 10px; font-size:13px }
   button.coll.on { background:var(--ink); color:var(--card) }
+  textarea { width:100%; min-height:90px; resize:vertical; font:inherit; padding:9px 10px;
+             color:var(--ink); background:var(--bg); border:1px solid var(--line); border-radius:8px }
 </style></head>
 <body>
 <header>
   <h1>AgentCircuit risk demo</h1>
-  <nav><button id="tab-pay">Payments</button><button class="ghost" id="tab-db">Database</button></nav>
+  <nav><button id="tab-pay">Payments</button><button class="ghost" id="tab-inv">Investigations</button><button class="ghost" id="tab-db">Database</button></nav>
   <span id="msg"></span>
   <button class="ghost" id="refresh">Refresh</button>
-  <select id="model" title="Investigator model"><option value="deepseek">DeepSeek (live)</option><option value="mock">mock (offline)</option></select>
+  <select id="role" title="Investigator role"><option value="user">User</option><option value="admin">Admin</option></select>
+  <select id="model" title="Investigation engine"><option value="dspy">DSPy ReAct (live)</option><option value="deepseek">LangGraph + DeepSeek (live)</option><option value="mock">LangGraph + mock (offline)</option></select>
   <button id="run">Run demo</button>
 </header>
 <main id="view-pay">
@@ -136,6 +139,11 @@ PAGE = """<!doctype html>
   <section class="card"><h2>Overview</h2><div class="stats" id="stats"></div></section>
   <section class="card"><h2>Payments (click one for its trace)</h2><div id="txs"></div></section>
   <section class="card"><h2>Trace</h2><div id="trace" class="empty">Select a payment.</div></section>
+</main>
+<main id="view-inv" hidden>
+  <section class="card"><h2>Investigation description</h2>
+    <textarea id="description" maxlength="2000" placeholder="Describe what happened, concerns to examine, or useful case context. DSPy treats this as untrusted context and verifies claims with tools."></textarea>
+  </section>
   <section class="card"><h2>Investigations (held payments)</h2><div id="invs" class="empty">Loading...</div></section>
 </main>
 <main id="view-db" hidden>
@@ -253,17 +261,18 @@ function renderDb() {
     el("div", {style: "overflow:auto"}, el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows))));
 }
 
+const TABS = ["pay", "inv", "db"];
 function tab(name) {
-  $("view-pay").hidden = name !== "pay"; $("view-db").hidden = name !== "db";
-  $("tab-pay").className = name === "pay" ? "" : "ghost"; $("tab-db").className = name === "db" ? "" : "ghost";
+  for (const t of TABS) { $("view-" + t).hidden = t !== name; $("tab-" + t).className = t === name ? "" : "ghost"; }
 }
-$("tab-pay").onclick = () => tab("pay"); $("tab-db").onclick = () => tab("db");
+for (const t of TABS) $("tab-" + t).onclick = () => tab(t);
 $("refresh").onclick = () => { load(); loadDb(); };
 $("run").onclick = async () => {
   $("run").disabled = true; $("msg").textContent = "Running demo...";
   try {
-    const model = $("model").value;
-    const r = await fetch("/api/run?model=" + encodeURIComponent(model), {method: "POST"}); const j = await r.json();
+    const model = $("model").value, role = $("role").value, description = $("description").value.trim();
+    const qs = new URLSearchParams({model, role, description});
+    const r = await fetch("/api/run?" + qs, {method: "POST"}); const j = await r.json();
     $("msg").textContent = j.ok ? "Demo finished (" + j.backend + ", " + model + ")." : "Demo failed: " + j.error;
     selected = null; $("trace").className = "empty"; $("trace").textContent = "Select a payment.";
     await load(); await loadDb();
@@ -428,22 +437,30 @@ def build_investigations_log(path: Path) -> dict:
     return {"investigations": rows, "count": len(rows)}
 
 
-def run_demo(path: Path, model: str = "mock") -> dict:
-    if model not in ("mock", "deepseek"):  # fixed allow-list; request data never reaches the command
-        return {"ok": False, "error": "unknown model"}
-    if model == "deepseek" and not (os.environ.get("LLM_MODEL") and os.environ.get("DEEPSEEK_API_KEY")):
-        return {"ok": False, "error": "deepseek needs LLM_MODEL and DEEPSEEK_API_KEY in .env"}
+def run_demo(path: Path, model: str = "mock", role: str = "user", description: str = "") -> dict:
+    if role not in {"user", "admin"}:
+        return {"ok": False, "error": "role must be user or admin"}
+    if model not in {"mock", "deepseek", "dspy"}:
+        return {"ok": False, "error": "unsupported investigator"}
+    if len(description) > 2000:
+        return {"ok": False, "error": "description is limited to 2000 characters"}
+    if model == "deepseek" and not os.environ.get("LLM_MODEL"):
+        return {"ok": False, "error": "deepseek needs LLM_MODEL in .env"}
+    if model == "dspy" and not (os.environ.get("DSPY_MODEL") or os.environ.get("LLM_MODEL")):
+        return {"ok": False, "error": "dspy needs DSPY_MODEL or LLM_MODEL in .env"}
     if not _run_lock.acquire(blocking=False):
         return {"ok": False, "error": "a demo run is already in progress"}
     try:
         cmd = [sys.executable, str(ROOT / "scripts" / "demo.py"), "--log", str(path), "--model", model]
+        if description:
+            cmd += ["--description", description]
         cmd += ["--keep"] if mongo_configured() else ["--memory"]
         proc = subprocess.run(  # fixed argument list; no request data reaches the command
             cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=180,
         )
         if proc.returncode != 0:
             return {"ok": False, "error": f"demo exited with code {proc.returncode}"}
-        return {"ok": True, "backend": "mongodb" if mongo_configured() else "memory", "model": model}
+        return {"ok": True, "backend": "mongodb" if mongo_configured() else "memory", "model": model, "role": role}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "demo timed out"}
     finally:
@@ -487,8 +504,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?")[0] == "/api/run":
             from urllib.parse import parse_qs, urlparse
 
-            model = parse_qs(urlparse(self.path).query).get("model", ["mock"])[0]
-            self._json(run_demo(self.log_path, model))
+            query = parse_qs(urlparse(self.path).query)
+            model = query.get("model", ["mock"])[0]
+            role = query.get("role", ["user"])[0]
+            description = query.get("description", [""])[0]
+            self._json(run_demo(self.log_path, model, role, description))
         else:
             self._json({"error": "not found"}, 404)
 

@@ -248,3 +248,22 @@ def test_correction_message_lists_valid_policy_ids(service, repo, admin, clock):
     correction = json.loads(seen[1][-1]["content"])
     assert correction["valid_policy_ids"] == sorted(POLICY_CATALOG)
     assert correction["issued_evidence_ids"] == []
+
+
+def test_langgraph_receives_user_description_as_unverified_context(service, repo, admin, clock):
+    d = make_single_pattern_hold(service, admin, clock)
+    seen = []
+
+    class Recording(MockModelProvider):
+        def complete(self, messages, tools, *, timeout_s):
+            seen.append(json.loads(messages[1]["content"]))
+            return super().complete(messages, tools, timeout_s=timeout_s)
+
+    inv = Investigator(
+        repository=repo, model=Recording(), registry=ToolRegistry.load(),
+        checkpointer=create_checkpointer("memory"), clock=clock,
+        user_description="Customer disputes the risk flag",
+    )
+    process_one(repository=repo, investigator=inv, run_id=RUN, worker_id="w1", clock=clock)
+    assert seen[0]["user_description"] == "Customer disputes the risk flag"
+    assert seen[0]["user_description_trust"].startswith("UNVERIFIED")

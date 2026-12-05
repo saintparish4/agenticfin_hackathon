@@ -25,7 +25,7 @@ with an `investigation_id`.
 | 5 | Ledger: final policy revalidation, debit, credit, transfer and decision in one unit of work. No external calls | `ledger.py` |
 | 6 | Run-isolated repository (memory for dev; MongoDB replica set/Atlas with a per-run write fence; no fallback) | `shared/repository.py`, `shared/database.py` |
 | 7 | Hold queue with leases; expired lease leads to read-only replay; a lost lease cannot finalize | `hold_queue.py`, `worker.py`, `scripts/worker.py` |
-| 8 | LangGraph investigator: model/tool loop, step/call/token/time budgets, one bounded correction, checkpoint per node | `workflow.py`, `investigation.py` |
+| 8 | Selectable LangGraph or DSPy ReAct investigator; both accept unverified user context, use scoped tools, and share deterministic enforcement | `workflow.py`, `dspy_investigator.py`, `investigation.py` |
 | 9 | Read-only, schema-validated, run-scoped tools. Config from `tools.toml`, implementations in `FUNCTIONS` | `tools/` |
 | 10 | LiteLLM live transport; explicit offline mock | `shared/model_provider.py` |
 | 11 | Code mode: Pyodide in Deno, opt-in, tool bridge, fails closed | `integrations/sandbox.py` |

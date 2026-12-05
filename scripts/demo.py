@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agentcircuit.contracts import Account, PaymentRequest, Role  # noqa: E402
 from agentcircuit.shared.model_provider import LiteLLMProvider, MockModelProvider  # noqa: E402
+from agentcircuit.risk_payment.dspy_investigator import DSPyInvestigator  # noqa: E402
 from agentcircuit.shared.observability import read_events, trace_for  # noqa: E402
 from agentcircuit.shared.checkpointing import create_checkpointer  # noqa: E402
 from agentcircuit.risk_payment.gateway import Caller, RiskPaymentService, ReviewError  # noqa: E402
@@ -128,15 +129,17 @@ def main() -> int:
                     help="MongoDB only: leave this run in the test database so the UI can read it live; "
                          "the next --keep run deletes the previous kept run")
     ap.add_argument("--log", default="demo_events.jsonl", help="audit log path (default: demo_events.jsonl)")
-    ap.add_argument("--model", default="mock", choices=["mock", "deepseek"],
-                    help="investigator model: mock (offline, default) or deepseek (LiteLLM, uses LLM_MODEL "
-                         "and DEEPSEEK_API_KEY from the environment)")
+    ap.add_argument("--model", default="mock", choices=["mock", "deepseek", "dspy"],
+                    help="investigator: mock, deepseek (LiteLLM), or dspy (DSPy ReAct)")
+    ap.add_argument("--description", default="", help="user-provided advisory investigation context")
     args = ap.parse_args()
     if args.memory and args.mongo:
         sys.exit("--memory and --mongo conflict")
     args.mongo = not args.memory
     if args.model == "deepseek" and not os.environ.get("LLM_MODEL"):
         sys.exit("--model deepseek needs LLM_MODEL in the environment")
+    if args.model == "dspy" and not (os.environ.get("DSPY_MODEL") or os.environ.get("LLM_MODEL")):
+        sys.exit("--model dspy needs DSPY_MODEL or LLM_MODEL in the environment")
 
     if args.keep and not args.mongo:
         sys.exit("--keep only makes sense with MongoDB (not --memory)")
@@ -156,12 +159,17 @@ def main() -> int:
     svc = RiskPaymentService(repo, clock=clock)
     admin = Caller("admin", run, frozenset({Role.ADMIN}))
     reviewer = Caller("reviewer-1", run, frozenset({Role.REVIEWER}))
-    investigator = Investigator(
-        repository=repo,
-        model=LiteLLMProvider(os.environ["LLM_MODEL"], max_tokens=800) if args.model == "deepseek" else MockModelProvider(),
-        registry=ToolRegistry.load(),
-        checkpointer=create_checkpointer("memory"), clock=clock,
-    )
+    registry = ToolRegistry.load()
+    if args.model == "dspy":
+        investigator = DSPyInvestigator(repository=repo, registry=registry, clock=clock,
+                                        user_description=args.description)
+    else:
+        investigator = Investigator(
+            repository=repo,
+            model=LiteLLMProvider(os.environ["LLM_MODEL"], max_tokens=800) if args.model == "deepseek" else MockModelProvider(),
+            registry=registry, checkpointer=create_checkpointer("memory"), clock=clock,
+            user_description=args.description,
+        )
     keys = iter(range(1, 1000))
 
     def pay(sender: str, receiver: str, cents: int, key: str | None = None):
