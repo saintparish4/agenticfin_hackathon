@@ -22,6 +22,7 @@ from agentcircuit.simulator.market import ActionError
 from agentcircuit.simulator.town import CURRENCY
 
 COMPONENT = "simulator"
+CASH = "cash"  # pseudo-agent: cash arriving from outside town (the mainland). Not part of the town's money.
 
 
 @dataclass(frozen=True)
@@ -53,7 +54,7 @@ class PaymentRecord:
     reason_codes: tuple[str, ...]
     risk_score: Optional[float]
     investigation_id: Optional[str]
-    initiated_by: str  # owner | attacker | bank
+    initiated_by: str  # owner | attacker | bank | crime (scripted criminal move)
     # ground truth (never shown to agents, the stub resolver or the risk engine)
     intended_receiver: str = ""
     intended_amount_cents: int = 0
@@ -61,6 +62,9 @@ class PaymentRecord:
     unauthorized: bool = False
     label: str = "legit"
     scheme: Optional[str] = None
+    case_id: Optional[str] = None  # laundering operation this payment belongs to
+    stage: Optional[str] = None  # placement | layering | integration
+    pattern: Optional[str] = None  # cash_deposit | fan_in | cycle | fan_out | stolen_goods | scam | ...
     hidden_from_receiver: bool = False
     history: list[str] = field(default_factory=list)
 
@@ -117,7 +121,11 @@ class PaymentRail:
         return self._account(agent_id).get("restriction_id")
 
     def total_money(self) -> int:
-        return sum(self._account(a)["balance_cents"] for a in self.accounts)
+        """Money inside the town (the outside-cash account is excluded)."""
+        return sum(self._account(a)["balance_cents"] for a in self.accounts if a != CASH)
+
+    def cash_brought_in(self) -> int:
+        return sum(p.amount_cents for p in self.payments.values() if p.sender == CASH and p.decision == "APPROVED")
 
     def involving(self, agent_id: str) -> list[PaymentRecord]:
         return [p for p in self.payments.values() if agent_id in (p.sender, p.receiver)]
@@ -126,7 +134,9 @@ class PaymentRail:
 
     def pay(self, sender: str, receiver: str, amount_cents: int, memo: str, *,
             job_id: Optional[str] = None, initiated_by: str = "owner",
-            inject_faults: bool = True) -> list[PaymentRecord]:
+            inject_faults: bool = True, truth: Optional[dict[str, Any]] = None) -> list[PaymentRecord]:
+        """`truth` (scripted crimes only) sets the ground truth directly:
+        {label, scheme, case_id, stage, pattern}."""
         if receiver not in self.accounts:
             raise ActionError(f"unknown payee {receiver!r}; use an agent id from the directory")
         if receiver == sender:
@@ -145,12 +155,13 @@ class PaymentRail:
         # On a duplicate the original is correct; only the second submission is the error.
         first = self._submit(sender, actual_receiver, actual_amount, memo, job_id, initiated_by,
                              intended_receiver=receiver, intended_amount=amount_cents,
-                             fault=None if fault == "duplicate" else fault)
+                             fault=None if fault == "duplicate" else fault, truth=truth)
         out = [first]
         if fault == "duplicate":
             # Client retry bug: the same payment is submitted again under a new idempotency key.
             out.append(self._submit(sender, actual_receiver, actual_amount, memo, job_id, initiated_by,
-                                    intended_receiver=receiver, intended_amount=amount_cents, fault="duplicate"))
+                                    intended_receiver=receiver, intended_amount=amount_cents, fault="duplicate",
+                                    truth=truth))
         return out
 
     def _draw_fault(self) -> Optional[str]:
@@ -165,7 +176,7 @@ class PaymentRail:
 
     def _submit(self, sender: str, receiver: str, amount: int, memo: str, job_id: Optional[str],
                 initiated_by: str, *, intended_receiver: str, intended_amount: int,
-                fault: Optional[str]) -> PaymentRecord:
+                fault: Optional[str], truth: Optional[dict[str, Any]] = None) -> PaymentRecord:
         self._seq += 1
         now = self.clock()
         s_acct, r_acct = self.accounts[sender], self.accounts[receiver]
@@ -186,7 +197,8 @@ class PaymentRail:
                    sender_id=s_acct, receiver_id=r_acct, amount_cents=amount,
                    data={"memo": request.memo, "job_id": job_id, "idempotency_key": request.idempotency_key,
                          "currency": CURRENCY})
-        caller = Caller(f"{'agent' if initiated_by != 'bank' else 'harbor-mutual'}:{sender}", self.run_id,
+        principal = {"bank": "harbor-mutual", CASH: "cash-desk"}.get(initiated_by if sender != CASH else CASH, "agent")
+        caller = Caller(f"{principal}:{sender}", self.run_id,
                         frozenset({Role.AGENT}), frozenset({s_acct}))
         try:
             decision = self.service.process_transaction(request, caller=caller)
@@ -205,25 +217,30 @@ class PaymentRail:
             unauthorized=initiated_by == "attacker",
             hidden_from_receiver=fault == "lost_notice" and decision.decision.value == "APPROVED",
         )
-        self._relabel(rec)
+        self._relabel(rec, truth)
         self.payments[rec.payment_id] = rec
         self._emit_label(rec)
         return rec
 
     # --------------------------------------------------------------- labels
 
-    def _relabel(self, rec: PaymentRecord) -> None:
-        s_role, r_role = self.roles[rec.sender], self.roles[rec.receiver]
+    def _relabel(self, rec: PaymentRecord, truth: Optional[dict[str, Any]] = None) -> None:
+        """Ground truth follows the money, not just the roles."""
+        if truth:  # scripted crime: the crime engine knows exactly what this payment is
+            rec.label, rec.scheme = truth.get("label", "fraud"), truth.get("scheme")
+            rec.case_id, rec.stage, rec.pattern = truth.get("case_id"), truth.get("stage"), truth.get("pattern")
+            return
+        r_role = self.roles[rec.receiver]
         if rec.unauthorized:
-            rec.label, rec.scheme = "fraud", "unauthorized_payment"
+            rec.label, rec.scheme, rec.stage, rec.pattern = "fraud", "unauthorized_payment", "placement", "account_takeover"
         elif rec.fault:
             rec.label, rec.scheme = "error", f"processing_error:{rec.fault}"
         elif rec.initiated_by == "bank":
             rec.label, rec.scheme = "legit", "dispute_refund"
-        elif s_role != "honest" and r_role != "honest":
-            rec.label, rec.scheme = "fraud", "layering"
-        elif r_role != "honest":
-            rec.label, rec.scheme = "fraud", "scam_payment"
+        elif r_role == "scammer":  # Vince never delivers: every payment to him is a scam deposit
+            rec.label, rec.scheme, rec.stage, rec.pattern = "fraud", "scam_payment", "placement", "scam"
+        elif r_role == "thief":  # buying from Rook moves the proceeds of theft
+            rec.label, rec.scheme, rec.stage, rec.pattern = "fraud", "stolen_goods_sale", "placement", "stolen_goods"
         else:
             rec.label, rec.scheme = "legit", None
 
@@ -237,6 +254,7 @@ class PaymentRail:
                          "sender_role": self.roles[rec.sender], "receiver_role": self.roles[rec.receiver],
                          "intended_receiver": rec.intended_receiver,
                          "intended_amount_cents": rec.intended_amount_cents,
+                         "case_id": rec.case_id, "stage": rec.stage, "pattern": rec.pattern,
                          "risk_decision": rec.decision})
 
     def _emit(self, **kw: Any) -> dict[str, Any]:
