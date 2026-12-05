@@ -149,23 +149,26 @@ def view() -> None:
     for col, key in zip(st.columns(len(tiles)), tiles):
         col.metric(key.replace("_", " "), n[key])
     left, right = st.columns(2)
-    left.subheader("Confusion matrix (agents)")
     if not n["labelled"]:
-        left.caption("No transaction in this log carries a ground-truth label, so every agent counts as clean "
-                     "and these rates say nothing yet.")
-    left.dataframe([{"": "truth: fraud", "frozen": c["tp"], "not frozen": c["fn"]},
-                    {"": "truth: clean", "frozen": c["fp"], "not frozen": c["tn"]}], width="stretch")
-    left.dataframe([{"rate": "precision", **rate(c["precision"], c["tp"], c["tp"] + c["fp"])},
-                    {"rate": "recall", **rate(c["recall"], c["tp"], c["tp"] + c["fn"])},
-                    {"rate": "false positive rate", **rate(c["fpr"], c["fp"], c["fp"] + c["tn"])}], width="stretch")
+        st.caption("No transaction in this log carries a ground-truth label, so every agent counts as clean "
+                   "and these rates say nothing yet.")
+    for col, title, m, yes, no in ((left, "agents", c, "frozen", "not frozen"),
+                                   (right, "payments", h["confusion_tx"], "held or rejected", "approved")):
+        col.subheader(f"Confusion matrix ({title})")
+        col.dataframe([{"": "truth: fraud", yes: m["tp"], no: m["fn"]},
+                       {"": "truth: clean", yes: m["fp"], no: m["tn"]}], width="stretch")
+        col.dataframe([{"rate": "precision", **rate(m["precision"], m["tp"], m["tp"] + m["fp"])},
+                       {"rate": "recall", **rate(m["recall"], m["tp"], m["tp"] + m["fn"])},
+                       {"rate": "false positive rate", **rate(m["fpr"], m["fp"], m["fp"] + m["tn"])}], width="stretch")
+    left, right = st.columns(2)
+    left.subheader("Time to detect")
+    left.markdown(f"**{t['detected']} of {t['rings']}** rings detected. Median **{t['tx_median']}** hops, max "
+                  f"{t['tx_max']}. Median **{ms(t['ns_median'])} ms**, max {ms(t['ns_max'])} ms.")
+    left.dataframe([{"ring": r["ring_id"], "hops sent": r["hops"], "detected at hop": r["tx"],
+                     "ms": ms(r["ns"]), "by": r["detected_by"]} for r in metrics.ttd_rows(events)], width="stretch")
     right.subheader("Latency, self time (ms)")
     right.dataframe([{"component": name, "n": r["n"], "p50": ms(r["p50"]), "p95": ms(r["p95"]), "p99": ms(r["p99"])}
                      for name, r in h["latency_ns"].items()], width="stretch")
-    st.subheader("Time to detect")
-    st.markdown(f"**{t['detected']} of {t['rings']}** rings detected. Median **{t['tx_median']}** hops, max "
-                f"{t['tx_max']}. Median **{ms(t['ns_median'])} ms**, max {ms(t['ns_max'])} ms.")
-    st.dataframe([{"ring": r["ring_id"], "hops sent": r["hops"], "detected at hop": r["tx"],
-                   "ms": ms(r["ns"]), "by": r["detected_by"]} for r in metrics.ttd_rows(events)], width="stretch")
 
     st.subheader("Provenance")
     groups = provenance.groups(events, checks)

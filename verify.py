@@ -60,13 +60,14 @@ def median(values):
 
 
 def headline(rows):
-    sent, decision, received, frozen, freeze_time = {}, {}, 0, set(), {}
+    sent, decision, last, received, frozen, freeze_time = {}, {}, {}, 0, set(), {}
     for r in rows:
         kind = r["kind"]
         if kind == "tx_sent":
             sent[r["tx_id"]] = r
-        elif kind == "tx_decision" and r["tx_id"] not in decision:
-            decision[r["tx_id"]] = r
+        elif kind == "tx_decision":
+            decision.setdefault(r["tx_id"], r)  # the first one times the transaction
+            last[r["tx_id"]] = r["decision"]  # the last one is its outcome
         elif kind == "tx_received":
             received += 1
         elif kind == "freeze":
@@ -75,17 +76,24 @@ def headline(rows):
                 freeze_time[r["tx_id"]] = r["t_end_ns"]
 
     approved = rejected = held = 0
-    for tx, d in decision.items():
+    p_tp = p_fp = p_fn = p_tn = 0
+    for tx, word in last.items():
         if tx in sent:
-            approved += d["decision"] == "approve"
-            rejected += d["decision"] == "reject"
-            held += d["decision"] == "hold"
+            approved += word == "approve"
+            rejected += word == "reject"
+            held += word == "hold"
+            truth = sent[tx].get("truth")
+            if truth is not None:
+                p_tp += bool(truth) and word != "approve"
+                p_fp += (not truth) and word != "approve"
+                p_fn += bool(truth) and word == "approve"
+                p_tn += (not truth) and word == "approve"
 
     agents, fraud = set(), set()
     for s in sent.values():
         agents.update((s["src"], s["dst"]))
         if s.get("truth"):
-            fraud.update((s["src"], s["dst"]))
+            fraud.update(s.get("attrs", {}).get("fraud_agents", (s["src"], s["dst"])))
     tp = fp = fn = tn = 0
     for a in agents:
         if a in fraud and a in frozen:
@@ -133,6 +141,10 @@ def headline(rows):
             "tp": tp, "fp": fp, "fn": fn, "tn": tn,
             "precision": wilson(tp, tp + fp), "recall": wilson(tp, tp + fn), "fpr": wilson(fp, fp + tn),
         },
+        "confusion_tx": {
+            "tp": p_tp, "fp": p_fp, "fn": p_fn, "tn": p_tn, "precision": wilson(p_tp, p_tp + p_fp),
+            "recall": wilson(p_tp, p_tp + p_fn), "fpr": wilson(p_fp, p_fp + p_tn),
+        },
         "ttd": {
             "rings": len(rings), "detected": len(ttd_tx),
             "tx_median": median(ttd_tx), "tx_max": max(ttd_tx, default=None),
@@ -147,7 +159,7 @@ def headline(rows):
 
 def deterministic(h):
     return {
-        "counts": h["counts"], "confusion": h["confusion"],
+        "counts": h["counts"], "confusion": h["confusion"], "confusion_tx": h["confusion_tx"],
         "ttd": {k: v for k, v in h["ttd"].items() if not k.startswith("ns_")},
         "latency_n": {name: row["n"] for name, row in h["latency_ns"].items()},
     }

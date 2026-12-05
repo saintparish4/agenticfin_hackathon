@@ -36,7 +36,7 @@ log = logging.getLogger("obs")
 Component = Literal["simulator", "risk", "graph", "dispute", "qwen", "gemini", "llm", "obs"]
 Kind = Literal[
     "run_start", "run_end", "tx_sent", "tx_received", "check", "cycle_detected",
-    "freeze", "tx_decision", "llm_call", "validation", "dispute_decision", "step", "obs_error",
+    "freeze", "unfreeze", "tx_decision", "llm_call", "validation", "dispute_decision", "step", "obs_error",
 ]
 # Metrics key on these exact strings, so these three kinds have a closed vocabulary.
 DECISIONS = {
@@ -51,6 +51,7 @@ REQUIRED = {
     "check": ("rule",),
     "cycle_detected": ("agents",),
     "freeze": ("agents",),
+    "unfreeze": ("agents",),
     "llm_call": ("request",),
 }
 

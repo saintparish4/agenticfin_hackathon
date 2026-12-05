@@ -4,11 +4,16 @@ Inputs are the log and nothing else. Ground truth is the simulator's own
 label on each tx_sent event (truth, ring_id), so it is in the log too.
 
 Definitions, fixed here and repeated independently in verify.py:
-- The confusion matrix is over AGENTS. Fraud agent: src or dst of any
-  transaction the simulator labelled fraud. Flagged agent: named in a freeze
-  event. Universe: every agent that appears in a tx_sent. It is not over
-  transactions, because a clean payment blocked only for touching a frozen
-  account is neither a detection nor a miss.
+- There are two confusion matrices, because pipelines act at two levels.
+  AGENTS: a fraud agent is the src or dst of a transaction labelled fraud, or
+  only the agents listed in that transaction's attrs["fraud_agents"] when the
+  simulator says who was the victim. A flagged agent is named in a freeze.
+  Universe: every agent that appears in a tx_sent.
+  PAYMENTS: a labelled, decided transaction is flagged when its outcome is
+  anything but approve. Read it with care on a pipeline that freezes agents:
+  a clean payment blocked for touching a frozen account counts against it.
+- A transaction's outcome is its LAST decision (a hold may end in a reject).
+  Its latency is measured to its FIRST.
 - Latency is SELF time: a span's duration minus its direct children's. That is
   what keeps Qwen and Gemini out of the risk and dispute numbers.
 - Percentiles are nearest-rank: no interpolation, so every reported latency is
@@ -65,6 +70,10 @@ def first_decisions(events: list[Event]) -> dict[str, Event]:
     return out
 
 
+def outcomes(events: list[Event]) -> dict[str, str]:
+    return {e.tx_id: e.decision for e in events if e.kind == "tx_decision"}
+
+
 def latency(events: list[Event]) -> dict[str, dict[str, int]]:
     child_ns: dict[str, int] = defaultdict(int)
     for e in events:
@@ -110,9 +119,12 @@ def ttd_rows(events: list[Event]) -> list[dict]:
 def headline(events: list[Event]) -> dict:
     """Every number the dashboard shows as a headline. verify.py must reproduce this exactly."""
     sent = {e.tx_id: e for e in events if e.kind == "tx_sent"}
-    decisions = first_decisions(events)
-    decided = set(decisions) & set(sent)
-    fraud_agents = {a for e in sent.values() if e.truth for a in (e.src, e.dst)}
+    outcome = outcomes(events)
+    decided = set(outcome) & set(sent)
+    fraud_agents = {a for e in sent.values() if e.truth for a in e.attrs.get("fraud_agents", (e.src, e.dst))}
+    labelled = {t for t in decided if sent[t].truth is not None}
+    fraud_tx = {t for t in labelled if sent[t].truth}
+    blocked = {t for t in labelled if outcome[t] != "approve"}
     frozen = {a for e in events if e.kind == "freeze" for a in e.agents}
     all_agents = {a for e in sent.values() for a in (e.src, e.dst)}
     rows = ttd_rows(events)
@@ -123,13 +135,14 @@ def headline(events: list[Event]) -> dict:
             "events": len(events), "sent": len(sent),
             "received": sum(e.kind == "tx_received" for e in events),
             "decided": len(decided), "undecided": len(sent) - len(decided),
-            "approved": sum(decisions[t].decision == "approve" for t in decided),
-            "rejected": sum(decisions[t].decision == "reject" for t in decided),
-            "held": sum(decisions[t].decision == "hold" for t in decided),
+            "approved": sum(outcome[t] == "approve" for t in decided),
+            "rejected": sum(outcome[t] == "reject" for t in decided),
+            "held": sum(outcome[t] == "hold" for t in decided),
             "labelled": sum(e.truth is not None for e in sent.values()),
             "frozen_agents": len(frozen),
         },
         "confusion": confusion(fraud_agents, frozen, all_agents),
+        "confusion_tx": confusion(fraud_tx, blocked, labelled),
         "ttd": {
             "rings": len(rows), "detected": len(tx),
             "tx_median": statistics.median(tx) if tx else None, "tx_max": max(tx, default=None),
@@ -143,7 +156,7 @@ def deterministic(h: dict) -> dict:
     """The part of headline() that a seeded re-run must reproduce exactly: everything
     that is a count or a decision. Wall-time numbers are excluded by construction."""
     return {
-        "counts": h["counts"], "confusion": h["confusion"],
+        "counts": h["counts"], "confusion": h["confusion"], "confusion_tx": h["confusion_tx"],
         "ttd": {k: v for k, v in h["ttd"].items() if not k.startswith("ns_")},
         "latency_n": {name: row["n"] for name, row in h["latency_ns"].items()},
     }

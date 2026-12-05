@@ -10,8 +10,11 @@ These have one implementation, not two. What proves them is fault injection:
 obs/faults.py breaks the log on purpose and tests/test_invariants.py pins
 exactly which checks go red for each fault.
 
-"After a freeze" is judged on timestamps, so it assumes one process (see
-events.py). A frozen agent may neither send nor receive.
+"After a freeze" is judged on timestamps, so it assumes one clock (see
+events.py). A frozen agent may neither send nor receive until an `unfreeze`.
+
+A `hold` is a decision but not a final one. The only legal thing after it is
+one `reject`: a held payment is never released, so hold then approve fails.
 """
 
 from __future__ import annotations
@@ -44,6 +47,8 @@ def money_conserved(events: list[Event], sent: dict[str, Event], decisions: dict
     name = "money conserved"
     start = next((e.attrs.get("balances") for e in events if e.kind == "run_start"), None)
     end = next((e.attrs.get("balances") for e in events if e.kind == "run_end"), None)
+    if start is None:  # a pipeline that only reports balances when it finishes
+        start = next((e.attrs.get("opening_balances") for e in events if e.kind == "run_end"), None)
     if start is None or end is None:
         return Check(name, None, "needs balances on run_start and run_end", [])
     ledger = defaultdict(float, start)
@@ -58,25 +63,31 @@ def money_conserved(events: list[Event], sent: dict[str, Event], decisions: dict
 
 
 def no_approval_after_freeze(events: list[Event], sent: dict[str, Event], decisions: dict[str, list[Event]]) -> Check:
-    frozen_at: dict[str, int] = {}
+    changes: dict[str, list[tuple[int, bool]]] = defaultdict(list)  # agent -> [(time, frozen?)]
     for e in events:
-        if e.kind == "freeze":
+        if e.kind in ("freeze", "unfreeze"):
             for a in e.agents:
-                frozen_at[a] = min(frozen_at.get(a, e.t_start_ns), e.t_start_ns)
+                changes[a].append((e.t_start_ns, e.kind == "freeze"))
+
+    def frozen(agent: str | None, at: int) -> bool:
+        state = [is_frozen for t, is_frozen in sorted(changes.get(agent, [])) if t <= at]
+        return bool(state) and state[-1]
+
     bad = []
     for tx, ds in decisions.items():
         who = sent.get(tx, ds[0])
         for d in ds:
-            after = any(d.t_start_ns >= frozen_at.get(a, d.t_start_ns + 1) for a in (who.src, who.dst))
-            if d.decision == "approve" and after:
+            if d.decision == "approve" and (frozen(who.src, d.t_start_ns) or frozen(who.dst, d.t_start_ns)):
                 bad.append(tx)
     return _verdict("no approvals after a freeze", bad, [], True, "approved for a frozen agent")
 
 
 def one_terminal_decision(sent: dict[str, Event], decisions: dict[str, list[Event]], done: bool) -> Check:
-    hard = [tx for tx, ds in decisions.items() if len(ds) > 1 or tx not in sent]
+    legal = (["approve"], ["reject"], ["hold"], ["hold", "reject"])
+    hard = [tx for tx, ds in decisions.items() if [d.decision for d in ds] not in legal or tx not in sent]
     missing = [tx for tx in sent if tx not in decisions]
-    return _verdict("one terminal decision per transaction", hard, missing, done, "with 0, 2+ or orphan decisions")
+    unit = "with no, conflicting or orphan decisions"
+    return _verdict("one terminal decision per transaction", hard, missing, done, unit)
 
 
 def received_equals_sent(events: list[Event], sent: dict[str, Event], done: bool) -> Check:
