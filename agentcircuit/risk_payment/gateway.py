@@ -343,9 +343,14 @@ class RiskPaymentService:
         return decision
 
     def restrict_account(
-        self, *, run_id: str, account_id: str, reason: str, evidence_ids: list[str], caller: Caller
+        self, *, run_id: str, account_id: str, reason: str, evidence_ids: list[str], caller: Caller,
+        payment_id: Optional[str] = None,
     ) -> str:
-        """AML-003: restriction only by explicit reviewer/admin action."""
+        """AML-003: restriction only by explicit reviewer/admin action.
+
+        payment_id names the payment whose review led to the restriction, when
+        there is one. It is recorded and logged so a restriction can be joined
+        to its cause; it changes nothing about who may restrict or why."""
         self._require_reviewer(caller, run_id)
         now = self.clock()
         restriction_id = "rst-" + new_id()[:16]
@@ -367,12 +372,13 @@ class RiskPaymentService:
                 "run_id": run_id, "restriction_id": restriction_id, "account_id": account_id,
                 "reason": reason[:280], "evidence_ids": evidence_ids, "rule_id": "AML-003",
                 "actor": caller.principal_id, "created_at": iso(now), "active": True,
+                "payment_id": payment_id,
             })
             return restriction_id
 
         rid = self.repository.atomic(run_id, _restrict)
         self._emit(event_type="account.restricted", run_id=run_id, agent_ids=[account_id],
-                   decision="RESTRICTED", reason_code="REVIEWER_ACTION", rule_id="AML-003",
+                   transaction_id=payment_id, decision="RESTRICTED", reason_code="REVIEWER_ACTION", rule_id="AML-003",
                    reason=reason[:280], data={"restriction_id": rid, "evidence_ids": evidence_ids})
         return rid
 
