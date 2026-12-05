@@ -142,6 +142,21 @@ def test_export_reads_a_run_directory_and_judges_money_from_its_summary(tmp_path
     assert balances(str(tmp_path / "missing"), {}) == {}
 
 
+def test_cash_brought_in_from_outside_town_is_checked_against_the_simulators_own_total(tmp_path):
+    run = tmp_path / "town-x"
+    run.mkdir()
+    rows = payment(1, "p1", "cash", "cass", "APPROVED", 10, fraud=True, roles=("launderer", "mule"))
+    rows.append(row(5, "run.summary", "SUMMARY", None, 20, "simulator"))
+    (run / "events.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    town = {"balances": {"cass": {"start": 5000, "end": 6000}}}  # cash is no resident: it has no balance here
+    for name, brought_in, ok in (("good", 1000, True), ("short", 900, False)):
+        (run / "summary.json").write_text(json.dumps({**town, "money": {"cash_brought_in_cents": brought_in}}))
+        out = str(tmp_path / f"{name}.obs.jsonl")
+        export(str(run), out)
+        money = invariants.check_all(read_events(out))[0]
+        assert (money.name, money.ok) == ("money conserved", ok), money.detail
+
+
 def test_a_hold_may_end_in_a_reject_but_never_in_an_approval():
     sent = ev("tx_sent", "simulator", tx_id="t1", src="a", dst="b", amount=1)
 

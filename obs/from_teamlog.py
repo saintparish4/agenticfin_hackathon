@@ -47,7 +47,12 @@ log redacts prompts unless the caller opts out, so a request body may read
 
 Balances. Opening and closing balances are not in the shared log. They are
 read from summary.json when it exists, so "money conserved" is PENDING while
-a run is in flight and judged once it has finished.
+a run is in flight and judged once it has finished. Cash a criminal brings in
+from outside town is no resident's balance: the summary gives it as one total
+(money.cash_brought_in_cents). It is written as the cash account's balance,
+opening at nothing and closing that far below, so the check replays the cash
+payments against the simulator's own figure instead of failing on an account
+the summary never listed.
 
 Health. The same summary.json says why the simulator stopped and how many of
 its own actions and model calls failed. That goes on run_end too, under
@@ -70,6 +75,7 @@ COMPONENT = {"simulator": "simulator", "risk_payment": "risk", "risk_worker": "r
 DECISION = {"APPROVED": "approve", "REJECTED": "reject", "HELD": "hold"}
 VALIDATION = {"validation_passed": "valid", "validation_failed": "invalid"}
 CLOCK_STEP_NS = 10_000_000  # two threads may stamp a few microseconds out of order; that is not a step
+CASH = "cash"  # the simulator's pseudo-agent for cash arriving from outside town (its rail.py)
 
 
 def new_state() -> dict:
@@ -181,12 +187,17 @@ def _summary(run_dir: str) -> dict | None:
 
 def balances(run_dir: str, accounts: dict[str, str]) -> dict:
     """run_end attrs from the simulator's summary.json, keyed by account id and in currency units."""
-    rows = (_summary(run_dir) or {}).get("balances")
+    summary = _summary(run_dir) or {}
+    rows = summary.get("balances")
     if rows is None:
         return {}
     known = {accounts[a]: b for a, b in rows.items() if a in accounts}
-    return {"opening_balances": {a: b["start"] / 100 for a, b in known.items()},
-            "balances": {a: b["end"] / 100 for a, b in known.items()}}
+    opening = {a: b["start"] / 100 for a, b in known.items()}
+    closing = {a: b["end"] / 100 for a, b in known.items()}
+    brought_in = (summary.get("money") or {}).get("cash_brought_in_cents")
+    if brought_in is not None and CASH in accounts:
+        opening[accounts[CASH]], closing[accounts[CASH]] = 0.0, -brought_in / 100
+    return {"opening_balances": opening, "balances": closing}
 
 
 def health(run_dir: str) -> dict:
