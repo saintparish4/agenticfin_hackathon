@@ -1,11 +1,11 @@
 """Simple local UI for the AgentCircuit risk demo.
 
-    python scripts/ui.py            # then open http://127.0.0.1:8842
+    python scripts/ui.py            # then open http://127.0.0.1:9000
 
 The page reads the audit log (JSONL). Refreshing never calls the pipeline or a model.
 
 Backend: if MONGODB_URI and MONGODB_TEST_DATABASE are set, "Run demo" runs
-scripts/demo.py --mongo --keep, and the Database tab reads that one demo run LIVE
+scripts/demo.py --keep (MongoDB is the demo default), and the Database tab reads that one demo run LIVE
 from MongoDB (read-only, scoped to the demo run recorded in <log>.run.json).
 Without them it falls back to the in-memory demo and shows its end-of-run snapshot,
 and the page says so. Use --memory to force the in-memory demo.
@@ -21,11 +21,29 @@ import os
 import subprocess
 import sys
 import threading
+from typing import Optional
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+
+def load_dotenv_file(path: Path) -> None:
+    """Read KEY=VALUE lines from .env into os.environ without overwriting existing values."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+load_dotenv_file(ROOT / ".env")
 
 from agentcircuit.shared.observability import read_events  # noqa: E402
 
@@ -110,6 +128,7 @@ PAGE = """<!doctype html>
   <nav><button id="tab-pay">Payments</button><button class="ghost" id="tab-db">Database</button></nav>
   <span id="msg"></span>
   <button class="ghost" id="refresh">Refresh</button>
+  <select id="model" title="Investigator model"><option value="deepseek">DeepSeek (live)</option><option value="mock">mock (offline)</option></select>
   <button id="run">Run demo</button>
 </header>
 <main id="view-pay">
@@ -117,6 +136,7 @@ PAGE = """<!doctype html>
   <section class="card"><h2>Overview</h2><div class="stats" id="stats"></div></section>
   <section class="card"><h2>Payments (click one for its trace)</h2><div id="txs"></div></section>
   <section class="card"><h2>Trace</h2><div id="trace" class="empty">Select a payment.</div></section>
+  <section class="card"><h2>Investigations (held payments)</h2><div id="invs" class="empty">Loading...</div></section>
 </main>
 <main id="view-db" hidden>
   <section class="card"><h2>Database (read-only)</h2><div id="dbview" class="empty">Loading...</div></section>
@@ -156,6 +176,33 @@ async function load() {
   });
   $("txs").replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows)));
   if (selected) showTrace(selected);
+  loadInvestigations();
+}
+
+async function loadInvestigations() {
+  const res = await fetch("/api/investigations"); const d = await res.json();
+  if (d.error) { $("invs").className = "empty"; $("invs").textContent = d.error; return; }
+  if (!d.count) { $("invs").className = "empty"; $("invs").textContent = "No investigations yet. Click Run demo."; return; }
+  $("invs").className = "";
+  const banner = el("div", {class: "mute", textContent: d.live
+    ? "LIVE from MongoDB database " + d.database + " | run " + d.run_id + " | read-only"
+    : "From the audit log (in-memory run)"});
+  const detail = d.investigations.filter(i => i.summary).map(i => el("details", {},
+    el("summary", {textContent: (i.transaction_id || "").slice(0, 12) + ": " + (i.recommendation || "") + " | " + i.evidence.length + " evidence"}),
+    el("p", {textContent: i.summary}),
+    el("ul", {}, ...i.findings.map(f => el("li", {textContent: f.pattern + ": " + (f.statement || "") + "  [" + f.policy_ids.join(", ") + "]"}))),
+    i.validation_errors.length ? el("p", {class: "mute", textContent: "validation errors: " + i.validation_errors.join("; ")}) : ""));
+  const head = el("tr", {}, ...["Payment", "Tools called", "Report", "Recommendation", "Enforcement", "Verified patterns"].map(h =>
+    el("th", {textContent: h})));
+  const rows = d.investigations.map(i => el("tr", {},
+    el("td", {class: "mono", textContent: (i.transaction_id || "").slice(0, 12)}),
+    el("td", {class: "mute", textContent: i.live_tools_note || i.tools.map(t => t.tool + (t.decision === "COMPLETED" ? "" : " (" + t.decision + ")")).join(", ")}),
+    el("td", {}, el("span", {class: "tag " + (i.status === "COMPLETE" ? "APPROVED" : ""), textContent: i.status || "NONE"})),
+    el("td", {textContent: i.recommendation || ""}),
+    el("td", {}, el("span", {class: "tag " + (i.enforcement === "REJECT" ? "REJECTED" : "HELD"), textContent: i.enforcement || ""}),
+       el("span", {class: "mute", textContent: "  " + (i.enforcement_reason || "")})),
+    el("td", {class: "mono", textContent: (i.verified_patterns || []).join(", ")})));
+  $("invs").replaceChildren(banner, el("div", {style: "overflow:auto"}, el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows))), ...detail);
 }
 
 async function showTrace(id) {
@@ -215,8 +262,9 @@ $("refresh").onclick = () => { load(); loadDb(); };
 $("run").onclick = async () => {
   $("run").disabled = true; $("msg").textContent = "Running demo...";
   try {
-    const r = await fetch("/api/run", {method: "POST"}); const j = await r.json();
-    $("msg").textContent = j.ok ? "Demo finished (" + j.backend + ")." : "Demo failed: " + j.error;
+    const model = $("model").value;
+    const r = await fetch("/api/run?model=" + encodeURIComponent(model), {method: "POST"}); const j = await r.json();
+    $("msg").textContent = j.ok ? "Demo finished (" + j.backend + ", " + model + ")." : "Demo failed: " + j.error;
     selected = null; $("trace").className = "empty"; $("trace").textContent = "Select a payment.";
     await load(); await loadDb();
   } finally { $("run").disabled = false; }
@@ -305,19 +353,97 @@ def build_db(path: Path) -> dict:
     return data
 
 
-def run_demo(path: Path) -> dict:
+def build_investigations_db(path: Path) -> Optional[dict]:
+    """Live read of the kept demo run's investigations and evidence from MongoDB (read-only)."""
+    pointer = Path(str(path) + ".run.json")
+    if not (mongo_configured() and pointer.exists()):
+        return None
+    try:
+        run = json.loads(pointer.read_text())["run_id"]
+        if not run.startswith("demo-"):
+            raise ValueError("not a demo run")
+        db = get_mongo_repo()._db
+        evidence = {d["data"]["evidence_id"]: d["data"]
+                    for d in db["evidence"].find({"simulation_run_id": run}).limit(500)}
+        rows = []
+        for d in db["investigations"].find({"simulation_run_id": run}).limit(100):
+            inv = d["data"]
+            report = inv.get("report") or {}
+            enf = inv.get("enforcement") or {}
+            ev_ids = sorted(e for e, v in evidence.items() if v.get("investigation_id") == inv["investigation_id"])
+            rows.append({
+                "investigation_id": inv["investigation_id"], "transaction_id": inv["payment_id"],
+                "status": inv.get("status"), "recommendation": report.get("recommendation"),
+                "summary": report.get("summary"), "findings": report.get("findings", []),
+                "validation_errors": inv.get("validation_errors", []),
+                "enforcement": enf.get("action"), "enforcement_reason": enf.get("reason"),
+                "verified_patterns": enf.get("verified_patterns", []),
+                "evidence": [{"id": e, "source": evidence[e].get("source"), "status": evidence[e].get("status"),
+                              "pattern": evidence[e].get("pattern"), "summary": evidence[e].get("summary")}
+                             for e in ev_ids],
+                "tools": [],
+                "live_tools_note": ", ".join(sorted({e.split("-")[3] if e.count("-") > 3 else e for e in ev_ids})),
+            })
+        return {"investigations": rows, "count": len(rows), "live": True, "database": db.name, "run_id": run}
+    except Exception as exc:  # report, never fall back silently to a different source
+        return {"investigations": [], "count": 0, "live": True,
+                "error": "live MongoDB read failed: " + (getattr(exc, "code", None) or type(exc).__name__)}
+
+
+def build_investigations(path: Path) -> dict:
+    live = build_investigations_db(path)
+    if live is not None:
+        return live
+    return build_investigations_log(path)
+
+
+def build_investigations_log(path: Path) -> dict:
+    """Investigations from the audit log: tool calls, the report, and the enforcement outcome.
+
+    Read-only. Investigation rows come from the same log the Payments tab uses, so
+    nothing here calls the model or the pipeline."""
+    by_inv: dict[str, dict] = {}
+    for e in sorted(read_events(path), key=lambda e: (e["recorded_at_ns"], e["pid"], e["seq"])):
+        inv_id = e.get("investigation_id")
+        if not inv_id:
+            continue
+        row = by_inv.setdefault(inv_id, {"investigation_id": inv_id, "transaction_id": e.get("transaction_id"),
+                                         "tools": [], "evidence_ids": [], "status": None, "recommendation": None,
+                                         "stop_reason": None, "enforcement": None, "verified_patterns": []})
+        t = e["event_type"]
+        data = e.get("data", {})
+        if t == "investigation.tool":
+            row["tools"].append({"tool": data.get("tool"), "decision": e["decision"],
+                                 "reason_code": e["reason_code"], "evidence_ids": data.get("evidence_ids", [])})
+            row["evidence_ids"] += [i for i in data.get("evidence_ids", []) if i not in row["evidence_ids"]]
+        elif t == "investigation.report":
+            row["status"] = "COMPLETE" if e["decision"] == "INVESTIGATION_COMPLETE" else "INCOMPLETE"
+            row["recommendation"] = data.get("recommendation")
+            row["stop_reason"] = data.get("stop_reason")
+        elif t == "enforcement.decision":
+            row["enforcement"] = e["decision"]
+            row["verified_patterns"] = data.get("verified_patterns", [])
+            row["enforcement_reason"] = e.get("reason")
+    rows = list(by_inv.values())
+    return {"investigations": rows, "count": len(rows)}
+
+
+def run_demo(path: Path, model: str = "mock") -> dict:
+    if model not in ("mock", "deepseek"):  # fixed allow-list; request data never reaches the command
+        return {"ok": False, "error": "unknown model"}
+    if model == "deepseek" and not (os.environ.get("LLM_MODEL") and os.environ.get("DEEPSEEK_API_KEY")):
+        return {"ok": False, "error": "deepseek needs LLM_MODEL and DEEPSEEK_API_KEY in .env"}
     if not _run_lock.acquire(blocking=False):
         return {"ok": False, "error": "a demo run is already in progress"}
     try:
-        cmd = [sys.executable, str(ROOT / "scripts" / "demo.py"), "--log", str(path)]
-        if mongo_configured():
-            cmd += ["--mongo", "--keep"]
+        cmd = [sys.executable, str(ROOT / "scripts" / "demo.py"), "--log", str(path), "--model", model]
+        cmd += ["--keep"] if mongo_configured() else ["--memory"]
         proc = subprocess.run(  # fixed argument list; no request data reaches the command
             cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=180,
         )
         if proc.returncode != 0:
             return {"ok": False, "error": f"demo exited with code {proc.returncode}"}
-        return {"ok": True, "backend": "mongodb" if mongo_configured() else "memory"}
+        return {"ok": True, "backend": "mongodb" if mongo_configured() else "memory", "model": model}
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "demo timed out"}
     finally:
@@ -349,6 +475,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(build_state(self.log_path))
         elif url.path == "/api/db":
             self._json(build_db(self.log_path))
+        elif url.path == "/api/investigations":
+            self._json(build_investigations(self.log_path))
         elif url.path == "/api/trace":
             tid = parse_qs(url.query).get("transaction_id", [""])[0]
             self._json(build_trace(self.log_path, tid))
@@ -356,8 +484,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path == "/api/run":
-            self._json(run_demo(self.log_path))
+        if self.path.split("?")[0] == "/api/run":
+            from urllib.parse import parse_qs, urlparse
+
+            model = parse_qs(urlparse(self.path).query).get("model", ["mock"])[0]
+            self._json(run_demo(self.log_path, model))
         else:
             self._json({"error": "not found"}, 404)
 
@@ -367,7 +498,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=8842)
+    ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--log", default=str(LOG))
     ap.add_argument("--memory", action="store_true", help="force the in-memory demo even if MongoDB is configured")
     args = ap.parse_args()

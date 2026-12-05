@@ -1,16 +1,18 @@
 """AgentCircuit risk section: end-to-end demo.
 
-    python scripts/demo.py                 # offline: in-memory backend + mock model
-    python scripts/demo.py --mongo         # MongoDB test database (see below)
+    python scripts/demo.py                 # MongoDB test database (default, see below) + mock model
+    python scripts/demo.py --memory        # in-memory backend, no database needed
+    python scripts/demo.py --model deepseek   # live investigator model
 
 It drives the real RiskPaymentService, worker and investigator with a simulated
 clock, then recomputes the headline checks from the audit log. Nothing here is a
 mock of the pipeline: only the model is the offline mock, and the data is made up.
 
---mongo needs MONGODB_URI and MONGODB_TEST_DATABASE in the environment (for
+MongoDB is the default and needs MONGODB_URI and MONGODB_TEST_DATABASE in the environment (for
 example `set -a; . ./.env; set +a`). It writes under a unique run ID in the test
 database and deletes it afterwards. It refuses to run if MONGODB_TEST_DATABASE
-equals MONGODB_DATABASE.
+equals MONGODB_DATABASE. If MongoDB is not configured the demo stops with an
+error; it does not fall back to memory unless you pass --memory.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agentcircuit.contracts import Account, PaymentRequest, Role  # noqa: E402
-from agentcircuit.shared.model_provider import MockModelProvider  # noqa: E402
+from agentcircuit.shared.model_provider import LiteLLMProvider, MockModelProvider  # noqa: E402
 from agentcircuit.shared.observability import read_events, trace_for  # noqa: E402
 from agentcircuit.shared.checkpointing import create_checkpointer  # noqa: E402
 from agentcircuit.risk_payment.gateway import Caller, RiskPaymentService, ReviewError  # noqa: E402
@@ -111,7 +113,7 @@ def make_repo(use_mongo: bool):
         return create_repository("memory"), None
     test_db = os.environ.get("MONGODB_TEST_DATABASE")
     if not test_db:
-        sys.exit("--mongo needs MONGODB_TEST_DATABASE")
+        sys.exit("MongoDB is the default backend and needs MONGODB_TEST_DATABASE (or pass --memory)")
     if test_db == os.environ.get("MONGODB_DATABASE"):
         sys.exit("MONGODB_TEST_DATABASE must differ from MONGODB_DATABASE")
     os.environ["MONGODB_DATABASE"] = test_db
@@ -120,15 +122,24 @@ def make_repo(use_mongo: bool):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mongo", action="store_true", help="use the MongoDB test database")
+    ap.add_argument("--memory", action="store_true", help="use the in-memory backend instead of MongoDB")
+    ap.add_argument("--mongo", action="store_true", help=argparse.SUPPRESS)  # kept for old command lines; now the default
     ap.add_argument("--keep", action="store_true",
-                    help="with --mongo: leave this run in the test database so the UI can read it live; "
+                    help="MongoDB only: leave this run in the test database so the UI can read it live; "
                          "the next --keep run deletes the previous kept run")
     ap.add_argument("--log", default="demo_events.jsonl", help="audit log path (default: demo_events.jsonl)")
+    ap.add_argument("--model", default="mock", choices=["mock", "deepseek"],
+                    help="investigator model: mock (offline, default) or deepseek (LiteLLM, uses LLM_MODEL "
+                         "and DEEPSEEK_API_KEY from the environment)")
     args = ap.parse_args()
+    if args.memory and args.mongo:
+        sys.exit("--memory and --mongo conflict")
+    args.mongo = not args.memory
+    if args.model == "deepseek" and not os.environ.get("LLM_MODEL"):
+        sys.exit("--model deepseek needs LLM_MODEL in the environment")
 
     if args.keep and not args.mongo:
-        sys.exit("--keep only makes sense with --mongo")
+        sys.exit("--keep only makes sense with MongoDB (not --memory)")
     log = Path(args.log)
     pointer = Path(str(log) + ".run.json")
     log.unlink(missing_ok=True)
@@ -146,7 +157,9 @@ def main() -> int:
     admin = Caller("admin", run, frozenset({Role.ADMIN}))
     reviewer = Caller("reviewer-1", run, frozenset({Role.REVIEWER}))
     investigator = Investigator(
-        repository=repo, model=MockModelProvider(), registry=ToolRegistry.load(),
+        repository=repo,
+        model=LiteLLMProvider(os.environ["LLM_MODEL"], max_tokens=800) if args.model == "deepseek" else MockModelProvider(),
+        registry=ToolRegistry.load(),
         checkpointer=create_checkpointer("memory"), clock=clock,
     )
     keys = iter(range(1, 1000))
@@ -164,7 +177,7 @@ def main() -> int:
             return {a["account_id"]: a["balance_cents"] for a in uow.find("accounts")}
 
     try:
-        print(f"AgentCircuit risk demo | run {run} | backend {repo.backend} | model mock (offline)")
+        print(f"AgentCircuit risk demo | run {run} | backend {repo.backend} | model {args.model}")
 
         heading("1. Setup: seven accounts, $10,000.00 each")
         names = ["alice", "bob", "carol", "dave", "erin", "frank", "grace"]

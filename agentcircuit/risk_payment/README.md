@@ -86,7 +86,7 @@ uv venv .venv && uv pip install --python .venv/bin/python -e '.[dev]' -e package
 |------|--------|
 | Gateway, policy, detectors, ledger, hold queue, investigator (mock model), review/recovery | Covered by local tests (in-memory backend) |
 | Code mode (Deno 2.6.7 + Pyodide 0.29.4) | Exercised locally: bridge calls, schema rejection and blocked network |
-| MongoDB backend / MongoDBSaver | **Not exercised.** Written against the pymongo API; only the standalone refusal is tested with a fake client |
-| LiteLLM live models | Not exercised in this change. Team report: live DeepSeek was verified in single runs only. Qwen is unverified live |
+| MongoDB backend | Live tests pass against a test database (`tests/test_live_mongodb.py`, `AGENTCIRCUIT_LIVE_MONGODB=1`). MongoDBSaver resume with a real model is not exercised |
+| Live investigation (LiteLLM + MongoDB) | `tests/test_live_investigation.py` passes with the `.env` model: a single-pattern hold stays HELD with a valid report, and a cycle + flagged-relationship hold is rejected under AML-002. Single runs only; model output can vary |
 | Nimble | Unverified live. The endpoint URL is configuration (`NIMBLE_API_URL`) |
 | ML weights | Synthetic-trained (`python -m agentcircuit_ml.train`, seed 7). Not validated on real data |
