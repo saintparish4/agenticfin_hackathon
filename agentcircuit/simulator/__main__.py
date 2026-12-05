@@ -64,9 +64,9 @@ def main(argv: list[str] | None = None) -> int:
 
     run_id = args.run_id or f"town-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}"
     if args.policy == "openrouter":
-        key = os.environ.get("OPENROUTER_API_KEY")
+        key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY")
         if not key:
-            print("OPENROUTER_API_KEY is not set (environment or .env)", file=sys.stderr)
+            print("neither OPENROUTER_API_KEY nor OPENAI_API_KEY is set (environment or .env)", file=sys.stderr)
             return 2
         policy = OpenRouterPolicy(model=args.model, api_key=key, concurrency=args.concurrency,
                                   temperature=args.temperature,

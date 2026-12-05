@@ -12,16 +12,27 @@ pipeline or the simulator changes, and nothing here imports them.
 Rules this file keeps:
 - emit() stays the only writer. span_id, parent and time come from upstream.
 - Nothing is made up. Ground truth is the simulator's own ground_truth.label
-  event, joined on transaction_id. Upstream logs no prompts or model bodies
-  (a team decision), so there are no llm_call events to show.
+  event: a payment's is joined on transaction_id, a dispute's becomes that
+  dispute's dispute_filed event (it is written when the dispute is filed).
+  The risk investigator logs no prompts or model bodies (a team decision), so
+  its model calls have none to show.
 - An upstream word this file does not know (a component, a decision) is
   passed through unchanged, so emit() records an obs_error and the dashboard
   goes red. Add the word to COMPONENT or DECISION; do not guess a default.
 - convert() is pure, so it is tested without a run directory.
 
-Timing. Upstream never fills start_ns/end_ns; the only clock is the wall
-clock recorded_at_ns. So every event is a moment, except tx_decision, which
-spans transaction.received to risk.decision: the time the risk service took.
+Timing. An event that carries start_ns/end_ns (a risk decision, a model call,
+a tool call) becomes a span of that measured length, ending at its wall-clock
+recorded_at_ns. Every other event is a moment. A model call is given the
+component "llm", so its time is reported apart from the investigator's.
+A risk decision from an older log with no timing spans transaction.received
+to risk.decision instead.
+
+Disputes. One upstream qwen.call is one model attempt and its validation, so
+it becomes two events: an llm_call (component "qwen", with the request and
+the raw response as logged) and the validation that judged it. The shared
+log redacts prompts unless the caller opts out, so a request body may read
+"[OMITTED]"; a call logged with no request at all says so instead of failing.
 
 Balances. Opening and closing balances are not in the shared log. They are
 read from summary.json when it exists, so "money conserved" is PENDING while
@@ -38,8 +49,10 @@ import time
 import obs
 
 COMPONENT = {"simulator": "simulator", "risk_payment": "risk", "risk_worker": "risk",
-             "risk_investigator": "risk", "dispute_stub": "dispute"}
+             "risk_investigator": "investigator", "dspy_risk_investigator": "investigator",
+             "dispute_stub": "dispute", "dispute_agent": "dispute"}
 DECISION = {"APPROVED": "approve", "REJECTED": "reject", "HELD": "hold"}
+VALIDATION = {"validation_passed": "valid", "validation_failed": "invalid"}
 
 
 def new_state() -> dict:
@@ -76,11 +89,17 @@ def convert(rows: list[dict], final: bool, state: dict) -> tuple[list[dict], int
         state["seq"][r["pid"]] = r["seq"] + 1
 
         f = {"component": COMPONENT.get(r["component"], r["component"]), "kind": "step",
-             "trace_id": r["trace_id"], "tx_id": tx, "span_id": r["span_id"], "parent_id": r.get("parent_span_id"),
+             "trace_id": r["trace_id"], "tx_id": tx, "dispute_id": r.get("dispute_id"),
+             "span_id": r["span_id"], "parent_id": r.get("parent_span_id"),
              "rule": r.get("rule_id"), "reason": r.get("reason") or r.get("reason_code"),
              "attempt": r.get("attempt"), "t_start_ns": t, "t_end_ns": t,
              "attrs": {"event_type": what, "data": data}}
-        cycle: list[str] = []
+        timed = r.get("start_ns") is not None and r.get("end_ns") is not None
+        if timed:
+            f["t_start_ns"] = t - max(0, r["end_ns"] - r["start_ns"])
+        if what == "investigation.node" and data.get("node") == "model":
+            f["component"] = "llm"
+        after: list[dict] = []  # events this row implies, written right behind it as its children
         if what == "transaction.sent":
             state["accounts"].update(zip(r.get("agent_ids") or [], (r["sender_id"], r["receiver_id"])))
             f.update(kind="tx_sent", src=r["sender_id"], dst=r["receiver_id"], amount=r["amount_cents"] / 100)
@@ -88,6 +107,7 @@ def convert(rows: list[dict], final: bool, state: dict) -> tuple[list[dict], int
                 roles = ((r["sender_id"], label.get("sender_role")), (r["receiver_id"], label.get("receiver_role")))
                 bad = [account for account, role in roles if role and role != "honest"]
                 f["truth"] = bool(label["is_fraud"])
+                f["ring_id"] = label.get("scheme") if f["truth"] else None  # time to detect is per fraud scheme
                 f["attrs"] = {"event_type": what, "data": data, "label": label,
                               **({"fraud_agents": bad} if f["truth"] and bad else {})}
         elif what == "transaction.received":
@@ -97,20 +117,33 @@ def convert(rows: list[dict], final: bool, state: dict) -> tuple[list[dict], int
             f.update(kind="tx_decision", decision=DECISION.get(r["decision"], r["decision"]),
                      rule=r.get("rule_id") or r.get("reason_code"))
             if what == "risk.decision":
-                f["t_start_ns"] = min(t, state["received_at"].get(tx, t))
-                cycle = data.get("cycle_account_ids") or []
+                if not timed:
+                    f["t_start_ns"] = min(t, state["received_at"].get(tx, t))
+                if data.get("cycle_account_ids"):
+                    after.append({"component": "graph", "kind": "cycle_detected", "span_id": f"cycle-{r['span_id']}",
+                                  "agents": data["cycle_account_ids"], "reason": r.get("reason")})
         elif what in ("account.restricted", "account.recovered"):
             f.update(kind="freeze" if what == "account.restricted" else "unfreeze", agents=r.get("agent_ids") or [])
+        elif what == "ground_truth.label" and data.get("kind") == "dispute":
+            f.update(kind="dispute_filed", truth=data.get("claim_valid"))
+        elif what == "qwen.call":
+            attempt = r.get("attempt") or data.get("attempt")
+            body = {k: v for k, v in data.items() if k not in ("request", "raw_response")}  # not stored twice
+            f.update(component="qwen", kind="llm_call", attempt=attempt, response=data.get("raw_response"),
+                     request=data.get("request") or {"logged_upstream": False},
+                     attrs={"event_type": what, "data": body})
+            errors = (data.get("validation") or {}).get("errors") or []
+            after.append({"component": "dispute", "kind": "validation", "span_id": f"validation-{r['span_id']}",
+                          "decision": VALIDATION.get(r["decision"], r["decision"]), "attempt": attempt,
+                          "reason": "; ".join(map(str, errors)) or None})
         elif what == "dispute.final_decision":
             f.update(kind="dispute_decision", decision=r["decision"])
         else:  # every other upstream event, including types added later, shows up in the trace as a step
             f.update(rule=r.get("rule_id") or data.get("tool") or data.get("node") or what, decision=r["decision"])
             state["ended"] = state["ended"] or (what == "run.summary" and r["component"] == "simulator")
         out.append(f)
-        if cycle:
-            out.append({"component": "graph", "kind": "cycle_detected", "trace_id": r["trace_id"], "tx_id": tx,
-                        "span_id": f"cycle-{r['span_id']}", "parent_id": r["span_id"], "agents": cycle,
-                        "reason": r.get("reason"), "t_start_ns": t, "t_end_ns": t})
+        out += [{"trace_id": r["trace_id"], "tx_id": tx, "dispute_id": r.get("dispute_id"),
+                 "parent_id": r["span_id"], "t_start_ns": t, "t_end_ns": t, **extra} for extra in after]
     return out, len(rows)
 
 

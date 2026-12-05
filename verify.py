@@ -59,8 +59,39 @@ def median(values):
     return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
 
 
+def rates(tp, fp, fn, tn):
+    return {"tp": tp, "fp": fp, "fn": fn, "tn": tn,
+            "precision": wilson(tp, tp + fp), "recall": wilson(tp, tp + fn), "fpr": wilson(fp, fp + tn)}
+
+
+def disputes(rows):
+    """Outcome counts, and upheld-or-denied against the simulator's label of each claim."""
+    claim, ruling = {}, {}
+    for r in rows:
+        if r["kind"] == "dispute_filed":
+            claim[r["dispute_id"]] = r.get("truth")
+        elif r["kind"] == "dispute_decision":
+            ruling[r.get("dispute_id") or r["span_id"]] = r["decision"]  # the last word on a dispute stands
+    n = {"upheld": 0, "denied": 0, "human_review": 0}
+    cell = {(truth, side): 0 for truth in (True, False) for side in ("upheld", "denied")}
+    labelled = 0
+    for key, word in ruling.items():
+        side = ("upheld" if word in ("approve_dispute", "refund_payment", "unfreeze_account")
+                else "denied" if word in ("reject_dispute", "keep_frozen") else None)
+        if side or word == "human_review":
+            n[side or "human_review"] += 1
+        if claim.get(key) is not None:
+            labelled += 1
+            if side:
+                cell[bool(claim[key]), side] += 1
+    counts = {"decided": len(ruling), **n, "labelled": labelled,
+              "undecided": sum(1 for key in claim if key not in ruling)}
+    return counts, rates(cell[True, "upheld"], cell[False, "upheld"], cell[True, "denied"], cell[False, "denied"])
+
+
 def headline(rows):
     sent, decision, last, received, frozen, freeze_time = {}, {}, {}, 0, set(), {}
+    dispute_counts, dispute_matrix = disputes(rows)
     for r in rows:
         kind = r["kind"]
         if kind == "tx_sent":
@@ -137,14 +168,10 @@ def headline(rows):
             "labelled": sum(s.get("truth") is not None for s in sent.values()),
             "frozen_agents": len(frozen),
         },
-        "confusion": {
-            "tp": tp, "fp": fp, "fn": fn, "tn": tn,
-            "precision": wilson(tp, tp + fp), "recall": wilson(tp, tp + fn), "fpr": wilson(fp, fp + tn),
-        },
-        "confusion_tx": {
-            "tp": p_tp, "fp": p_fp, "fn": p_fn, "tn": p_tn, "precision": wilson(p_tp, p_tp + p_fp),
-            "recall": wilson(p_tp, p_tp + p_fn), "fpr": wilson(p_fp, p_fp + p_tn),
-        },
+        "confusion": rates(tp, fp, fn, tn),
+        "confusion_tx": rates(p_tp, p_fp, p_fn, p_tn),
+        "disputes": dispute_counts,
+        "confusion_disputes": dispute_matrix,
         "ttd": {
             "rings": len(rings), "detected": len(ttd_tx),
             "tx_median": median(ttd_tx), "tx_max": max(ttd_tx, default=None),
@@ -160,6 +187,7 @@ def headline(rows):
 def deterministic(h):
     return {
         "counts": h["counts"], "confusion": h["confusion"], "confusion_tx": h["confusion_tx"],
+        "disputes": h["disputes"], "confusion_disputes": h["confusion_disputes"],
         "ttd": {k: v for k, v in h["ttd"].items() if not k.startswith("ns_")},
         "latency_n": {name: row["n"] for name, row in h["latency_ns"].items()},
     }
@@ -178,5 +206,5 @@ if __name__ == "__main__":
         print(f"{path}  deterministic={digest(deterministic(h))}  full={digest(h)}")
     if len(results) == 2:
         same = deterministic(results[0]) == deterministic(results[1])
-        print("REPLAY OK: identical counts, confusion matrix and time-to-detect" if same else "REPLAY MISMATCH")
+        print("REPLAY OK: identical counts, confusion matrices and time-to-detect" if same else "REPLAY MISMATCH")
         sys.exit(0 if same else 1)

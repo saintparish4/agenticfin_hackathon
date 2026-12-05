@@ -12,6 +12,11 @@ Definitions, fixed here and repeated independently in verify.py:
   PAYMENTS: a labelled, decided transaction is flagged when its outcome is
   anything but approve. Read it with care on a pipeline that freezes agents:
   a clean payment blocked for touching a frozen account counts against it.
+  DISPUTES: a dispute whose filing carries the simulator's label (was the
+  claim true?) and that was decided one way or the other. Upheld means the
+  claimant got what they asked for; denied means they did not. A dispute sent
+  to human review is counted, and is in neither row of the matrix. Precision
+  here is the share of upheld claims that were true.
 - A transaction's outcome is its LAST decision (a hold may end in a reject).
   Its latency is measured to its FIRST.
 - Latency is SELF time: a span's duration minus its direct children's. That is
@@ -33,6 +38,8 @@ from collections import defaultdict
 from obs.events import Event
 
 Z = 1.96  # 95% two-sided
+UPHELD = {"approve_dispute", "refund_payment", "unfreeze_account"}
+DENIED = {"reject_dispute", "keep_frozen"}
 
 
 def wilson(k: int, n: int) -> list[float] | None:
@@ -127,6 +134,11 @@ def headline(events: list[Event]) -> dict:
     blocked = {t for t in labelled if outcome[t] != "approve"}
     frozen = {a for e in events if e.kind == "freeze" for a in e.agents}
     all_agents = {a for e in sent.values() for a in (e.src, e.dst)}
+    filed = {e.dispute_id: e for e in events if e.kind == "dispute_filed"}
+    ruling = {e.dispute_id or e.span_id: e.decision for e in events if e.kind == "dispute_decision"}
+    upheld = {d for d, word in ruling.items() if word in UPHELD}
+    denied = {d for d, word in ruling.items() if word in DENIED}
+    told = {d for d in ruling if d in filed and filed[d].truth is not None}
     rows = ttd_rows(events)
     tx = [r["tx"] for r in rows if r["tx"] is not None]
     ns = [r["ns"] for r in rows if r["ns"] is not None]
@@ -143,6 +155,12 @@ def headline(events: list[Event]) -> dict:
         },
         "confusion": confusion(fraud_agents, frozen, all_agents),
         "confusion_tx": confusion(fraud_tx, blocked, labelled),
+        "disputes": {
+            "decided": len(ruling), "upheld": len(upheld), "denied": len(denied),
+            "human_review": sum(word == "human_review" for word in ruling.values()),
+            "labelled": len(told), "undecided": len(set(filed) - set(ruling)),
+        },
+        "confusion_disputes": confusion({d for d in told if filed[d].truth}, upheld, told & (upheld | denied)),
         "ttd": {
             "rings": len(rows), "detected": len(tx),
             "tx_median": statistics.median(tx) if tx else None, "tx_max": max(tx, default=None),
@@ -157,6 +175,7 @@ def deterministic(h: dict) -> dict:
     that is a count or a decision. Wall-time numbers are excluded by construction."""
     return {
         "counts": h["counts"], "confusion": h["confusion"], "confusion_tx": h["confusion_tx"],
+        "disputes": h["disputes"], "confusion_disputes": h["confusion_disputes"],
         "ttd": {k: v for k, v in h["ttd"].items() if not k.startswith("ns_")},
         "latency_n": {name: row["n"] for name, row in h["latency_ns"].items()},
     }
