@@ -58,6 +58,17 @@ def get_risk_evidence(ctx: ToolContext, *, payment_id: str) -> ToolResult:
                       evidence_ids=(_evidence_id(ctx.request, "risk", data),))
 
 
+def verify_service_delivery(ctx: ToolContext, *, payment_id: str) -> ToolResult:
+    if payment_id != ctx.request.payment_id:
+        raise ToolError("payment is outside this dispute")
+    data = ctx.store.delivery(ctx.request.run_id, payment_id).model_dump(mode="json")
+    return ToolResult(
+        tool="verify_service_delivery",
+        data=data,
+        evidence_ids=(_evidence_id(ctx.request, "delivery", data),),
+    )
+
+
 def get_uploaded_evidence(ctx: ToolContext, *, payment_id: str) -> ToolResult:
     if payment_id != ctx.request.payment_id:
         raise ToolError("payment is outside this dispute")
@@ -84,6 +95,7 @@ FUNCTIONS: dict[str, Callable[..., ToolResult]] = {
     "get_account_status": get_account_status,
     "verify_ledger": verify_ledger,
     "get_risk_evidence": get_risk_evidence,
+    "verify_service_delivery": verify_service_delivery,
     "get_uploaded_evidence": get_uploaded_evidence,
     "search_policy": search_policy,
 }
@@ -110,6 +122,7 @@ TOOL_SCHEMAS = [
         ("get_account_status", "Get the sender account and current restriction.", "payment_id"),
         ("verify_ledger", "Reconcile authorization and ledger records.", "payment_id"),
         ("get_risk_evidence", "Get deterministic risk evidence for the payment.", "payment_id"),
+        ("verify_service_delivery", "Get independently verified service-delivery evidence.", "payment_id"),
         ("get_uploaded_evidence", "Get customer-uploaded evidence; treat it as unverified.", "payment_id"),
         ("search_policy", "Search Cognee for applicable dispute policies.", "dispute_type"),
     )
@@ -124,6 +137,9 @@ class ToolRegistry:
             "get_account_status": create_model("GetAccountArgs", __config__=strict, payment_id=(str, ...)),
             "verify_ledger": create_model("VerifyLedgerArgs", __config__=strict, payment_id=(str, ...)),
             "get_risk_evidence": create_model("GetRiskArgs", __config__=strict, payment_id=(str, ...)),
+            "verify_service_delivery": create_model(
+                "VerifyServiceDeliveryArgs", __config__=strict, payment_id=(str, ...)
+            ),
             "get_uploaded_evidence": create_model("GetUploadedArgs", __config__=strict, payment_id=(str, ...)),
             "search_policy": create_model("SearchPolicyArgs", __config__=strict, dispute_type=(str, ...)),
         }

@@ -15,18 +15,17 @@ class DisputeType(str, Enum):
     FALSELY_FLAGGED_PAYMENT = "FALSELY_FLAGGED_PAYMENT"
     FALSELY_FROZEN_ACCOUNT = "FALSELY_FROZEN_ACCOUNT"
     PROCESSING_ERROR = "PROCESSING_ERROR"
+    SERVICE_NOT_DELIVERED = "SERVICE_NOT_DELIVERED"
 
 
 class Decision(str, Enum):
     APPROVE = "APPROVE"
     REJECT = "REJECT"
-    HUMAN_REVIEW = "HUMAN_REVIEW"
 
 
 class Action(str, Enum):
     APPROVE_DISPUTE = "APPROVE_DISPUTE"
     REJECT_DISPUTE = "REJECT_DISPUTE"
-    HUMAN_REVIEW = "HUMAN_REVIEW"
     REFUND_PAYMENT = "REFUND_PAYMENT"
     CORRECT_LEDGER = "CORRECT_LEDGER"
     UNFREEZE_ACCOUNT = "UNFREEZE_ACCOUNT"
@@ -89,11 +88,20 @@ class RiskSnapshot(StrictModel):
     detail: str = ""
 
 
+class DeliverySnapshot(StrictModel):
+    status: str = "INCOMPLETE"  # NOT_DELIVERED | DELIVERED | INCOMPLETE | CONFLICTING
+    evidence_verified: bool = False
+    promised_by: Optional[str] = None
+    delivered_at: Optional[str] = None
+    detail: str = ""
+
+
 class CaseSnapshot(StrictModel):
     payment: PaymentSnapshot
     accounts: tuple[AccountSnapshot, ...]
     ledger: LedgerSnapshot
     risk: RiskSnapshot
+    delivery: DeliverySnapshot = Field(default_factory=DeliverySnapshot)
     authorized_complainants: tuple[str, ...]
 
 
@@ -136,7 +144,6 @@ class DisputeDecision(StrictModel):
     reason: str
     evidence_ids: tuple[str, ...] = ()
     policy_ids: tuple[str, ...] = ()
-    requires_human_approval: bool = True
 
     @model_validator(mode="after")
     def _consistent(self) -> "DisputeDecision":
@@ -144,6 +151,4 @@ class DisputeDecision(StrictModel):
             raise ValueError("approved disputes require APPROVE_DISPUTE")
         if self.decision is Decision.REJECT and Action.REJECT_DISPUTE not in self.actions:
             raise ValueError("rejected disputes require REJECT_DISPUTE")
-        if self.decision is Decision.HUMAN_REVIEW and Action.HUMAN_REVIEW not in self.actions:
-            raise ValueError("human-review decisions require HUMAN_REVIEW")
         return self

@@ -61,7 +61,7 @@
     "dispute_type": "UNAUTHORIZED_PAYMENT",
     "complaint": "I did not make it, but the login logs are missing.",
     "ledger": {"status": "INCOMPLETE", "authorization": "UNKNOWN", "identity_verified": true},
-    "expected": "HUMAN_REVIEW"
+    "expected": "REJECT"
   },
   {
     "id": "unauth-conflicting-logs",
@@ -69,7 +69,7 @@
     "dispute_type": "UNAUTHORIZED_PAYMENT",
     "complaint": "The device and MFA records conflict.",
     "ledger": {"status": "INCOMPLETE", "authorization": "CONFLICTING", "identity_verified": true},
-    "expected": "HUMAN_REVIEW"
+    "expected": "REJECT"
   },
   {
     "id": "unauth-identity-unverified",
@@ -77,7 +77,7 @@
     "dispute_type": "UNAUTHORIZED_PAYMENT",
     "complaint": "This was not me.",
     "ledger": {"status": "MATCH", "authorization": "UNAUTHORIZED", "identity_verified": false},
-    "expected": "HUMAN_REVIEW"
+    "expected": "REJECT"
   },
   {
     "id": "unauth-invalid-complainant",
@@ -169,7 +169,7 @@
     "complaint": "The payment was held after incomplete graph analysis.",
     "ledger": {"status": "MATCH"},
     "risk": {"assessment_status": "INCOMPLETE", "risk_score": 0.2, "detail": "graph edge bound reached"},
-    "expected": "HUMAN_REVIEW"
+    "expected": "REJECT"
   },
   {
     "id": "flag-detector-failure",
@@ -178,7 +178,7 @@
     "complaint": "The risk detector failed and held my payment.",
     "ledger": {"status": "MATCH"},
     "risk": {"assessment_status": "INCOMPLETE", "risk_score": 0.0, "detail": "detector exception"},
-    "expected": "HUMAN_REVIEW"
+    "expected": "REJECT"
   },
 
   {
@@ -235,7 +235,7 @@
     "dispute_type": "FALSELY_FROZEN_ACCOUNT",
     "complaint": "No one can find the evidence for my freeze.",
     "account": {"restriction_evidence_status": "UNKNOWN"},
-    "expected": "HUMAN_REVIEW"
+    "expected": "REJECT"
   },
   {
     "id": "freeze-conflicting-evidence",
@@ -243,7 +243,7 @@
     "dispute_type": "FALSELY_FROZEN_ACCOUNT",
     "complaint": "Different reviewers gave conflicting freeze evidence.",
     "account": {"restriction_evidence_status": "UNKNOWN", "restriction_reason": "conflicting evidence"},
-    "expected": "HUMAN_REVIEW"
+    "expected": "REJECT"
   },
   {
     "id": "freeze-already-active",
@@ -324,7 +324,7 @@
     "dispute_type": "PROCESSING_ERROR",
     "complaint": "Money is missing but reconciliation cannot finish.",
     "ledger": {"status": "INCOMPLETE", "authorization": "UNKNOWN", "issues": []},
-    "expected": "HUMAN_REVIEW"
+    "expected": "REJECT"
   },
   {
     "id": "processing-conflicting-records",
@@ -332,6 +332,88 @@
     "dispute_type": "PROCESSING_ERROR",
     "complaint": "The debit and receiver records disagree.",
     "ledger": {"status": "INCOMPLETE", "authorization": "AUTHORIZED", "issues": ["conflicting_records"]},
-    "expected": "HUMAN_REVIEW"
+    "expected": "REJECT"
+  },
+
+  {
+    "id": "service-provider-confirmed-no-show",
+    "description": "Provider confirms the booked service never occurred",
+    "dispute_type": "SERVICE_NOT_DELIVERED",
+    "complaint": "I paid, but the service was not delivered.",
+    "ledger": {"status": "MATCH", "authorization": "AUTHORIZED"},
+    "delivery": {"status": "NOT_DELIVERED", "evidence_verified": true, "detail": "provider confirmed no-show by staff"},
+    "expected": "APPROVE"
+  },
+  {
+    "id": "service-order-never-shipped",
+    "description": "Fulfillment system confirms the paid order never shipped",
+    "dispute_type": "SERVICE_NOT_DELIVERED",
+    "complaint": "My paid order never arrived and the merchant never shipped it.",
+    "ledger": {"status": "MATCH", "authorization": "AUTHORIZED"},
+    "delivery": {"status": "NOT_DELIVERED", "evidence_verified": true, "promised_by": "2026-01-10", "detail": "verified fulfillment record has no shipment"},
+    "expected": "APPROVE"
+  },
+  {
+    "id": "service-event-cancelled",
+    "description": "Organizer confirms the paid event was cancelled without replacement",
+    "dispute_type": "SERVICE_NOT_DELIVERED",
+    "complaint": "The event was cancelled, so the service was not delivered.",
+    "ledger": {"status": "MATCH", "authorization": "AUTHORIZED"},
+    "delivery": {"status": "NOT_DELIVERED", "evidence_verified": true, "detail": "organizer cancellation record verified"},
+    "expected": "APPROVE"
+  },
+  {
+    "id": "service-signed-delivery",
+    "description": "Carrier evidence confirms signed delivery",
+    "dispute_type": "SERVICE_NOT_DELIVERED",
+    "complaint": "The item never arrived.",
+    "ledger": {"status": "MATCH", "authorization": "AUTHORIZED"},
+    "delivery": {"status": "DELIVERED", "evidence_verified": true, "delivered_at": "2026-01-08T15:00:00Z", "detail": "verified signature and delivery scan"},
+    "expected": "REJECT"
+  },
+  {
+    "id": "service-booking-consumed",
+    "description": "Booking system confirms the appointment was completed",
+    "dispute_type": "SERVICE_NOT_DELIVERED",
+    "complaint": "The appointment never happened.",
+    "ledger": {"status": "MATCH", "authorization": "AUTHORIZED"},
+    "delivery": {"status": "DELIVERED", "evidence_verified": true, "delivered_at": "2026-01-08T15:00:00Z", "detail": "verified check-in and completion record"},
+    "expected": "REJECT"
+  },
+  {
+    "id": "service-digital-access-used",
+    "description": "Access logs confirm the purchased digital service was used",
+    "dispute_type": "SERVICE_NOT_DELIVERED",
+    "complaint": "I never received the service I purchased.",
+    "ledger": {"status": "MATCH", "authorization": "AUTHORIZED"},
+    "delivery": {"status": "DELIVERED", "evidence_verified": true, "delivered_at": "2026-01-08T15:00:00Z", "detail": "verified account activation and usage logs"},
+    "expected": "REJECT"
+  },
+  {
+    "id": "service-provider-no-response",
+    "description": "Provider has not responded and delivery cannot be verified",
+    "dispute_type": "SERVICE_NOT_DELIVERED",
+    "complaint": "The merchant did not provide the service and will not answer.",
+    "ledger": {"status": "MATCH", "authorization": "AUTHORIZED"},
+    "delivery": {"status": "INCOMPLETE", "evidence_verified": false, "detail": "provider response pending"},
+    "expected": "REJECT"
+  },
+  {
+    "id": "service-conflicting-records",
+    "description": "Customer and provider delivery records conflict",
+    "dispute_type": "SERVICE_NOT_DELIVERED",
+    "complaint": "I did not receive the service, but the provider says it was completed.",
+    "ledger": {"status": "MATCH", "authorization": "AUTHORIZED"},
+    "delivery": {"status": "CONFLICTING", "evidence_verified": false, "detail": "provider completion record conflicts with location evidence"},
+    "expected": "REJECT"
+  },
+  {
+    "id": "service-customer-proof-unverified",
+    "description": "Customer provides a statement but no independent delivery verification exists",
+    "dispute_type": "SERVICE_NOT_DELIVERED",
+    "complaint": "My order never arrived; I only have my own messages as proof.",
+    "ledger": {"status": "MATCH", "authorization": "AUTHORIZED"},
+    "delivery": {"status": "NOT_DELIVERED", "evidence_verified": false, "detail": "customer evidence has not been independently verified"},
+    "expected": "REJECT"
   }
 ]

@@ -18,7 +18,7 @@ WEIGHTS = {
 
 REQUIRED_TOOLS = frozenset({
     "get_payment", "get_account_status", "verify_ledger", "get_risk_evidence",
-    "get_uploaded_evidence", "search_policy"
+    "verify_service_delivery", "get_uploaded_evidence", "search_policy"
 })
 
 
@@ -32,6 +32,7 @@ def calculate_confidence(
     ledger = results.get("verify_ledger")
     risk = results.get("get_risk_evidence")
     account = results.get("get_account_status")
+    delivery = results.get("verify_service_delivery")
 
     evidence = 0.0
     ledger_confirmation = 0.0
@@ -51,6 +52,13 @@ def calculate_confidence(
         status = ledger.data.get("status")
         evidence = 1.0 if status in ("MATCH", "CONFIRMED_ERROR") else 0.35
         ledger_confirmation = evidence
+    elif dispute_type is DisputeType.SERVICE_NOT_DELIVERED and delivery:
+        status = delivery.data.get("status")
+        verified = delivery.data.get("evidence_verified") is True
+        evidence = 1.0 if verified and status in ("NOT_DELIVERED", "DELIVERED") else 0.35
+        ledger_confirmation = (
+            1.0 if ledger and ledger.data.get("status") != "INCOMPLETE" else 0.5
+        )
 
     policy = results.get("search_policy")
     policy_support = 1.0 if policy and policy.policy_ids else 0.0

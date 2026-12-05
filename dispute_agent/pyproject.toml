@@ -11,8 +11,13 @@ dependencies = [
 
 [project.optional-dependencies]
 live = ["litellm>=1.40"]
+knowledge = ["cognee>=1.6.12,<2"]
 mongo = ["pymongo>=4.6"]
-eval = ["ragas>=0.4"]
+eval = [
+  "ragas>=0.4,<0.5",
+  "datasets>=4,<5",
+  "huggingface-hub>=0.34,<1",
+]
 dev = ["pytest>=8"]
 
 [build-system]

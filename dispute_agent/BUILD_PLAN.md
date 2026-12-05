@@ -10,19 +10,20 @@ or changes an account.
 2. `FALSELY_FLAGGED_PAYMENT`
 3. `FALSELY_FROZEN_ACCOUNT`
 4. `PROCESSING_ERROR`
+5. `SERVICE_NOT_DELIVERED`
 
 ## Flow
 
 ```text
 handoff payload
     -> validate caller and payment
-    -> Claude requests read-only tools
-    -> tools collect payment, account, ledger and risk evidence
+    -> Qwen requests read-only tools
+    -> tools collect payment, account, ledger, risk and service-delivery evidence
     -> policy search through Cognee
-    -> Claude produces a cited JSON analysis
+    -> Qwen produces a cited JSON analysis
     -> deterministic confidence calculation
     -> deterministic decision rules
-    -> APPROVE, REJECT or HUMAN_REVIEW recommendation
+    -> APPROVE or REJECT recommendation
 ```
 
 The LLM explains and organizes evidence. Python rules make the final recommendation.
@@ -41,16 +42,17 @@ authorized service outside this package.
 - `scoring.py`: deterministic confidence calculation.
 - `decision.py`: deterministic approve/reject/review rules.
 - `simulator.py`: runs the scenario catalog.
-- `scenarios/scenarios.json`: test cases for all four dispute types.
+- `scenarios/scenarios.json`: test cases for all five dispute types.
 
 ## Safety rules
 
 - The LLM cannot mutate accounts, payments or the ledger.
 - Tool arguments are validated and scoped to the current payment.
 - A report may cite only evidence and policies returned by tools.
-- Missing or conflicting facts go to human review.
+- Missing, unverified or conflicting facts fail closed to rejection.
+- There is no human-review or escalation outcome.
 - Confidence measures certainty in the evidence, not the probability that the
   customer is honest.
 - Ragas is an offline evaluation tool; it is not used to approve live disputes.
-- Production startup fails closed when Claude or Cognee configuration is missing.
+- Production startup fails closed when Qwen or Cognee configuration is missing.
 

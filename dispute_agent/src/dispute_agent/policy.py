@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -16,6 +17,10 @@ import certifi
 from dispute_agent.contracts import DisputeType
 
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parents[2] / "policies" / "dispute_policies.md"
+DEFAULT_COGNEE_DATASET = "agentcircuit-dispute-policies-binary-bge-base-en-v1-5"
+APPROVED_EMBEDDING_PROVIDER = "fastembed"
+APPROVED_EMBEDDING_MODEL = "BAAI/bge-base-en-v1.5"
+APPROVED_EMBEDDING_DIMENSIONS = 768
 
 
 class PolicyError(RuntimeError):
@@ -27,6 +32,38 @@ class PolicyHit:
     policy_id: str
     text: str
     source: str
+
+
+@dataclass(frozen=True)
+class EmbeddingSettings:
+    provider: str
+    model: str
+    dimensions: int
+
+    @classmethod
+    def from_env(cls) -> "EmbeddingSettings":
+        try:
+            dimensions = int(
+                os.environ.get("EMBEDDING_DIMENSIONS", str(APPROVED_EMBEDDING_DIMENSIONS))
+            )
+        except ValueError as exc:
+            raise PolicyError("EMBEDDING_DIMENSIONS must be an integer") from exc
+        settings = cls(
+            provider=os.environ.get("EMBEDDING_PROVIDER", APPROVED_EMBEDDING_PROVIDER),
+            model=os.environ.get("EMBEDDING_MODEL", APPROVED_EMBEDDING_MODEL),
+            dimensions=dimensions,
+        )
+        expected = (
+            APPROVED_EMBEDDING_PROVIDER,
+            APPROVED_EMBEDDING_MODEL,
+            APPROVED_EMBEDDING_DIMENSIONS,
+        )
+        if (settings.provider, settings.model, settings.dimensions) != expected:
+            raise PolicyError(
+                "The dispute policy index must use "
+                f"{expected[0]}:{expected[1]} with {expected[2]} dimensions"
+            )
+        return settings
 
 
 class PolicyRetriever(Protocol):
@@ -71,6 +108,9 @@ class SimulatedCogneePolicyRetriever:
 
 class CogneeClient:
     """Small client for Cognee's add, cognify and search API endpoints."""
+
+    name = "cognee-cloud"
+    embedding_identity = "server-controlled"
 
     def __init__(self, base_url: str, api_key: str = "", *, timeout_s: float = 30.0) -> None:
         if not base_url:
@@ -129,14 +169,125 @@ class CogneeClient:
         )
 
 
+class LocalCogneeClient:
+    """In-process Cognee configured with the approved open-weight embedder."""
+
+    name = "cognee-local-bge"
+
+    def __init__(self, settings: EmbeddingSettings, root: Path) -> None:
+        self.settings = settings
+        self.root = root.resolve()
+        self.embedding_identity = (
+            f"{settings.provider}:{settings.model}:{settings.dimensions}"
+        )
+
+    @classmethod
+    def from_env(cls) -> "LocalCogneeClient":
+        root = Path(
+            os.environ.get(
+                "COGNEE_LOCAL_ROOT",
+                str(Path(__file__).resolve().parents[2] / ".cognee"),
+            )
+        )
+        return cls(EmbeddingSettings.from_env(), root)
+
+    @staticmethod
+    def _run(awaitable: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(awaitable)
+        raise PolicyError("Local Cognee sync adapter cannot run inside an active event loop")
+
+    def _configure(self) -> Any:
+        try:
+            import cognee
+        except ImportError as exc:
+            raise PolicyError(
+                "Local Cognee is not installed; run pip install -e 'dispute_agent[knowledge]'"
+            ) from exc
+
+        system_root = self.root / "system"
+        data_root = self.root / "data"
+        system_root.mkdir(parents=True, exist_ok=True)
+        data_root.mkdir(parents=True, exist_ok=True)
+        cognee.config.system_root_directory(str(system_root))
+        cognee.config.data_root_directory(str(data_root))
+        cognee.config.set_embedding_config(
+            {
+                "embedding_provider": self.settings.provider,
+                "embedding_model": self.settings.model,
+                "embedding_dimensions": self.settings.dimensions,
+            }
+        )
+
+        llm_provider = os.environ.get("DISPUTE_LLM_PROVIDER", "")
+        llm_model = os.environ.get("DISPUTE_LLM_MODEL", "")
+        if llm_provider:
+            cognee.config.set_llm_provider(llm_provider)
+        if llm_model:
+            cognee.config.set_llm_model(llm_model)
+        if llm_provider == "anthropic" and os.environ.get("ANTHROPIC_API_KEY"):
+            cognee.config.set_llm_api_key(os.environ["ANTHROPIC_API_KEY"])
+        elif os.environ.get("DISPUTE_LLM_API_KEY"):
+            cognee.config.set_llm_api_key(os.environ["DISPUTE_LLM_API_KEY"])
+        if os.environ.get("DISPUTE_LLM_BASE_URL"):
+            cognee.config.set_llm_endpoint(os.environ["DISPUTE_LLM_BASE_URL"])
+        try:
+            cognee_llm_max_tokens = int(os.environ.get("COGNEE_LLM_MAX_TOKENS", "4096"))
+        except ValueError as exc:
+            raise PolicyError("COGNEE_LLM_MAX_TOKENS must be an integer") from exc
+        cognee.config.set_llm_config({
+            "llm_max_completion_tokens": cognee_llm_max_tokens,
+            # Cognee 1.6's native plain-text connection test does not forward
+            # llm_max_completion_tokens, so pass the LiteLLM argument explicitly.
+            "llm_args": {"max_tokens": cognee_llm_max_tokens},
+        })
+        return cognee
+
+    def current_embedding(self) -> EmbeddingSettings:
+        cognee = self._configure()
+        actual = EmbeddingSettings(
+            provider=str(cognee.config.get("embedding_provider")),
+            model=str(cognee.config.get("embedding_model")),
+            dimensions=int(cognee.config.get("embedding_dimensions")),
+        )
+        if actual != self.settings:
+            raise PolicyError(f"Cognee embedding configuration mismatch: {actual}")
+        return actual
+
+    def add(self, text: str, dataset: str) -> Any:
+        cognee = self._configure()
+        return self._run(cognee.add(text, dataset_name=dataset))
+
+    def cognify(self, dataset: str) -> Any:
+        cognee = self._configure()
+        return self._run(cognee.cognify(datasets=[dataset], run_in_background=False))
+
+    def search(self, query: str, dataset: str) -> Any:
+        cognee = self._configure()
+        return self._run(
+            cognee.search(
+                query_text=query,
+                query_type=cognee.SearchType.CHUNKS,
+                datasets=[dataset],
+                top_k=8,
+            )
+        )
+
+
 class CogneePolicyRetriever:
     """Required production policy retriever backed by Cognee."""
 
-    name = "cognee"
-
-    def __init__(self, client: CogneeClient, dataset: str = "agentcircuit-dispute-policies") -> None:
+    def __init__(
+        self,
+        client: CogneeClient | LocalCogneeClient,
+        dataset: str = DEFAULT_COGNEE_DATASET,
+    ) -> None:
         self.client = client
         self.dataset = dataset
+        self.name = client.name
+        self.embedding_identity = client.embedding_identity
 
     def search(self, dispute_type: DisputeType, complaint: str) -> list[PolicyHit]:
         raw = self.client.search(
@@ -151,6 +302,7 @@ class CogneePolicyRetriever:
             DisputeType.FALSELY_FLAGGED_PAYMENT: {"DSP-002", "DSP-005"},
             DisputeType.FALSELY_FROZEN_ACCOUNT: {"DSP-003", "DSP-005"},
             DisputeType.PROCESSING_ERROR: {"DSP-004", "DSP-005"},
+            DisputeType.SERVICE_NOT_DELIVERED: {"DSP-006", "DSP-005"},
         }[dispute_type]
         for item in chunks:
             text = item if isinstance(item, str) else str(item.get("text") or item.get("content") or item)
@@ -166,5 +318,13 @@ class CogneePolicyRetriever:
 
 def production_policy_retriever() -> CogneePolicyRetriever:
     """Production factory: Cognee is mandatory and there is no local fallback."""
-    return CogneePolicyRetriever(CogneeClient.from_env())
+    mode = os.environ.get("COGNEE_MODE", "cloud").lower()
+    dataset = os.environ.get("COGNEE_DATASET", DEFAULT_COGNEE_DATASET)
+    if mode == "local":
+        client: CogneeClient | LocalCogneeClient = LocalCogneeClient.from_env()
+    elif mode == "cloud":
+        client = CogneeClient.from_env()
+    else:
+        raise PolicyError("COGNEE_MODE must be 'local' or 'cloud'")
+    return CogneePolicyRetriever(client, dataset)
 

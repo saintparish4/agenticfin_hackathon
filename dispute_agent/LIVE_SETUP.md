@@ -8,32 +8,38 @@ simulators. Live mode intentionally fails closed unless both services are presen
 Required environment values:
 
 ```bash
-COGNEE_API_URL=https://tenant-889ff981-c7ef-46bc-8044-8d0376f867a6.gcp.cognee.ai
-COGNEE_API_KEY=your-key
-COGNEE_DATASET=agentcircuit-dispute-policies
+COGNEE_MODE=local
+COGNEE_DATASET=agentcircuit-dispute-policies-bge-base-en-v1-5
+COGNEE_LOCAL_ROOT=dispute_agent/.cognee
+EMBEDDING_PROVIDER=fastembed
+EMBEDDING_MODEL=BAAI/bge-base-en-v1.5
+EMBEDDING_DIMENSIONS=768
 ```
 
-Use the tenant-specific Cognee API host. The web dashboard URL
-(`platform.cognee.ai`) is not the API URL.
+Local mode is required when the application must prove the exact embedding model.
+The hosted tenant API does not expose a per-ingestion embedding override.
 
 Once reachable, ingest policies:
 
 ```bash
+python3 -m pip install -e 'dispute_agent[knowledge]'
 set -a; source dispute_agent/.env; set +a
 PYTHONPATH=dispute_agent/src python3 -m dispute_agent.ingest_policies
 ```
 
-## Claude
+## Qwen
 
 Required environment values:
 
 ```bash
-DISPUTE_LLM_PROVIDER=anthropic
-DISPUTE_LLM_MODEL=anthropic/claude-sonnet-5-5
-ANTHROPIC_API_KEY=your-key
+DISPUTE_LLM_PROVIDER=qwen
+DISPUTE_LLM_MODEL=openrouter/qwen/qwen3-30b-a3b-instruct-2507
+DISPUTE_LLM_BASE_URL=https://openrouter.ai/api/v1
+DISPUTE_LLM_API_KEY=your-openrouter-key
+DISPUTE_LLM_ENABLE_THINKING=false
 ```
 
-No custom base URL is required when calling Anthropic directly.
+This exact Instruct 2507 model is non-thinking and supports tool calls through OpenRouter.
 
 Install the live transport:
 

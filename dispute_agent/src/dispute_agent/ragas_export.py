@@ -21,6 +21,13 @@ def build_ragas_records(scenarios_path: Path = SCENARIOS_PATH) -> list[dict[str,
         agent = DisputeAgent.simulated(ReadOnlyCaseStore(snapshot))
         result = agent.run(request)
         policy_context = agent.cognee.search(result.dispute_type, request.complaint)
+        evidence_contexts = [
+            "Payment evidence: " + snapshot.payment.model_dump_json(),
+            "Account evidence: " + snapshot.accounts[0].model_dump_json(),
+            "Ledger evidence: " + snapshot.ledger.model_dump_json(),
+            "Risk evidence: " + snapshot.risk.model_dump_json(),
+            "Service delivery evidence: " + snapshot.delivery.model_dump_json(),
+        ]
         records.append({
             "user_input": request.complaint,
             "response": json.dumps({
@@ -28,8 +35,11 @@ def build_ragas_records(scenarios_path: Path = SCENARIOS_PATH) -> list[dict[str,
                 "reason": result.reason,
                 "actions": [action.value for action in result.actions],
             }),
-            "retrieved_contexts": [hit.text for hit in policy_context],
-            "reference": json.dumps({"decision": raw["expected"]}),
+            "retrieved_contexts": evidence_contexts + [hit.text for hit in policy_context],
+            "reference": (
+                f"Expected decision: {raw['expected']}. Dispute type: {raw['dispute_type']}. "
+                f"Reviewed case: {raw['description']}."
+            ),
             "reference_topics": [raw["dispute_type"]],
         })
     return records

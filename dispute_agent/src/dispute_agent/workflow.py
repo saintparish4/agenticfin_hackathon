@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import time
+from pathlib import Path
 from typing import Any, Optional, TypedDict
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -21,6 +24,7 @@ from dispute_agent.model import (
     SimulatedLLMProvider,
     production_llm_provider,
 )
+from dispute_agent.observability import AgentTrace, JsonlTraceSink, TraceSink
 from dispute_agent.policy import (
     PolicyError,
     PolicyRetriever,
@@ -35,7 +39,11 @@ SYSTEM_PROMPT = (
     "You are a read-only payment dispute investigator. "
     "Use every available tool, including Cognee policy search. Return JSON only with: "
     "dispute_type, summary, facts, evidence_ids, policy_ids, recommendation. "
-    "Cite only IDs returned by tools. You cannot change accounts or move money."
+    "Cite only IDs returned by tools. You cannot change accounts or move money. "
+    "For SERVICE_NOT_DELIVERED, recommend APPROVE when verify_service_delivery returns "
+    "status NOT_DELIVERED with evidence_verified true; recommend REJECT when it returns "
+    "status DELIVERED with evidence_verified true; otherwise recommend REJECT. "
+    "There is no escalation outcome: insufficient or conflicting evidence must be REJECT."
 )
 
 
@@ -66,12 +74,15 @@ class DisputeAgent:
         cognee: PolicyRetriever,
         checkpointer: Any | None = None,
         max_steps: int = 16,
+        trace_sink: TraceSink | None = None,
     ) -> None:
         self.store = store
         self.llm = llm
         self.cognee = cognee
         self.registry = ToolRegistry()
         self.max_steps = max_steps
+        self.trace_sink = trace_sink
+        self.last_trace: AgentTrace | None = None
         self.graph = self._build().compile(checkpointer=checkpointer or MemorySaver())
 
     @classmethod
@@ -82,7 +93,14 @@ class DisputeAgent:
     @classmethod
     def production(cls, store: ReadOnlyCaseStore) -> "DisputeAgent":
         """Live factory. Startup fails unless both the LLM and Cognee are configured."""
-        return cls(store=store, llm=production_llm_provider(), cognee=production_policy_retriever())
+        trace_path = os.environ.get("DISPUTE_TRACE_PATH", "")
+        sink = JsonlTraceSink(Path(trace_path)) if trace_path else None
+        return cls(
+            store=store,
+            llm=production_llm_provider(),
+            cognee=production_policy_retriever(),
+            trace_sink=sink,
+        )
 
     def _request(self, state: DisputeState) -> DisputeRequest:
         return DisputeRequest.model_validate(state["request"])
@@ -150,6 +168,7 @@ class DisputeAgent:
             ("get_account_status", {"payment_id": request.payment_id}),
             ("verify_ledger", {"payment_id": request.payment_id}),
             ("get_risk_evidence", {"payment_id": request.payment_id}),
+            ("verify_service_delivery", {"payment_id": request.payment_id}),
             ("get_uploaded_evidence", {"payment_id": request.payment_id}),
             ("search_policy", {"dispute_type": self._kind(state).value}),
         )
@@ -205,7 +224,7 @@ class DisputeAgent:
                             "facts": ["string"],
                             "evidence_ids": ["issued evidence ID"],
                             "policy_ids": ["issued policy ID"],
-                            "recommendation": "APPROVE, REJECT, or HUMAN_REVIEW",
+                            "recommendation": "APPROVE or REJECT",
                         },
                         "available_evidence_ids": sorted(issued_evidence),
                         "available_policy_ids": sorted(issued_policies),
@@ -307,8 +326,48 @@ class DisputeAgent:
         return graph
 
     def run(self, request: DisputeRequest) -> DisputeDecision:
+        started = time.monotonic()
         state = self.graph.invoke(
             {"request": request.model_dump(mode="json"), "steps": 0},
             {"configurable": {"thread_id": request.dispute_id}, "recursion_limit": self.max_steps + 10},
         )
-        return DisputeDecision.model_validate(state["decision"])
+        decision = DisputeDecision.model_validate(state["decision"])
+        results = {
+            name: ToolResult.model_validate(value)
+            for name, value in state.get("tool_results", {}).items()
+        }
+        evidence_ids = sorted(
+            {item for result in results.values() for item in result.evidence_ids}
+        )
+        policy_ids = sorted(
+            {item for result in results.values() for item in result.policy_ids}
+        )
+        trace = AgentTrace(
+            trace_id=request.trace_id or request.dispute_id,
+            dispute_id=request.dispute_id,
+            llm_provider=self.llm.name,
+            policy_provider=self.cognee.name,
+            embedding=str(getattr(self.cognee, "embedding_identity", "simulated")),
+            duration_ms=round((time.monotonic() - started) * 1_000, 3),
+            steps=int(state.get("steps", 0)),
+            llm_turns=sum(
+                1 for message in state.get("messages", []) if message.get("role") == "assistant"
+            ),
+            tool_calls=tuple(results),
+            evidence_ids=tuple(evidence_ids),
+            policy_ids=tuple(policy_ids),
+            citations_valid=bool(state.get("citations_valid", False)),
+            confidence=decision.confidence,
+            decision=decision.decision,
+            validation_errors=tuple(state.get("validation_errors", [])),
+            workflow_errors=tuple(state.get("workflow_errors", [])),
+            corrections=int(state.get("corrections", 0)),
+        )
+        self.last_trace = trace
+        if self.trace_sink is not None:
+            try:
+                self.trace_sink.emit(trace)
+            except OSError:
+                # An unavailable log destination must not change a dispute outcome.
+                pass
+        return decision

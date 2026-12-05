@@ -44,6 +44,11 @@ class SimulatedLLMProvider:
         if request.get("claimed_type"):
             return DisputeType(request["claimed_type"])
         complaint = request.get("complaint", "").lower()
+        if any(phrase in complaint for phrase in (
+            "service not delivered", "service was not delivered", "did not receive the service",
+            "merchant did not provide", "item never arrived", "order never arrived",
+        )):
+            return DisputeType.SERVICE_NOT_DELIVERED
         if any(word in complaint for word in ("freeze", "frozen", "restricted")):
             return DisputeType.FALSELY_FROZEN_ACCOUNT
         if any(word in complaint for word in ("duplicate", "wrong amount", "not received", "processing")):
@@ -72,15 +77,16 @@ class SimulatedLLMProvider:
                 ToolCall(call_id="llm-2", name="get_account_status", arguments={"payment_id": payment_id}),
                 ToolCall(call_id="llm-3", name="verify_ledger", arguments={"payment_id": payment_id}),
                 ToolCall(call_id="llm-4", name="get_risk_evidence", arguments={"payment_id": payment_id}),
-                ToolCall(call_id="llm-5", name="get_uploaded_evidence", arguments={"payment_id": payment_id}),
-                ToolCall(call_id="llm-6", name="search_policy", arguments={"dispute_type": dispute_type}),
+                ToolCall(call_id="llm-5", name="verify_service_delivery", arguments={"payment_id": payment_id}),
+                ToolCall(call_id="llm-6", name="get_uploaded_evidence", arguments={"payment_id": payment_id}),
+                ToolCall(call_id="llm-7", name="search_policy", arguments={"dispute_type": dispute_type}),
             )
             self.requested_tools.extend(call.name for call in calls)
             return LLMResponse(content=None, tool_calls=calls, total_tokens=50)
 
         results = {m["name"]: json.loads(m["content"]) for m in tool_messages}
         kind = DisputeType(request["claimed_type"])
-        recommendation = Decision.HUMAN_REVIEW
+        recommendation = Decision.REJECT
         if kind is DisputeType.UNAUTHORIZED_PAYMENT:
             auth = results["verify_ledger"]["data"]["authorization"]
             identity = results["verify_ledger"]["data"]["identity_verified"]
@@ -93,7 +99,7 @@ class SimulatedLLMProvider:
             recommendation = (
                 Decision.APPROVE if status == "INVALID"
                 else Decision.REJECT if status == "VALID"
-                else Decision.HUMAN_REVIEW
+                else Decision.REJECT
             )
         elif kind is DisputeType.FALSELY_FROZEN_ACCOUNT:
             account = results["get_account_status"]["data"]
@@ -104,15 +110,23 @@ class SimulatedLLMProvider:
                 recommendation = (
                     Decision.APPROVE if status == "INVALID"
                     else Decision.REJECT if status == "VALID"
-                    else Decision.HUMAN_REVIEW
+                    else Decision.REJECT
                 )
         elif kind is DisputeType.PROCESSING_ERROR:
             status = results["verify_ledger"]["data"]["status"]
             recommendation = (
                 Decision.APPROVE if status == "CONFIRMED_ERROR"
                 else Decision.REJECT if status == "MATCH"
-                else Decision.HUMAN_REVIEW
+                else Decision.REJECT
             )
+        elif kind is DisputeType.SERVICE_NOT_DELIVERED:
+            delivery = results["verify_service_delivery"]["data"]
+            if delivery["evidence_verified"] and delivery["status"] == "NOT_DELIVERED":
+                recommendation = Decision.APPROVE
+            elif delivery["evidence_verified"] and delivery["status"] == "DELIVERED":
+                recommendation = Decision.REJECT
+            else:
+                recommendation = Decision.REJECT
 
         evidence_ids = sorted({
             ev for result in results.values() for ev in result.get("evidence_ids", [])
@@ -125,6 +139,8 @@ class SimulatedLLMProvider:
             f"authorization={results['verify_ledger']['data']['authorization']}",
             f"account_status={results['get_account_status']['data']['status']}",
             f"risk_status={results['get_risk_evidence']['data']['assessment_status']}",
+            f"delivery_status={results['verify_service_delivery']['data']['status']}",
+            f"delivery_evidence_verified={results['verify_service_delivery']['data']['evidence_verified']}",
         ]
         report = {
             "dispute_type": kind.value,
@@ -138,9 +154,17 @@ class SimulatedLLMProvider:
 
 
 class LiteLLMProvider:
-    """Live Anthropic, OpenAI or Qwen provider through LiteLLM."""
+    """Live Anthropic, OpenAI or hosted open-weight Qwen through LiteLLM."""
 
-    def __init__(self, provider: str, model: str, *, api_base: str = "") -> None:
+    def __init__(
+        self,
+        provider: str,
+        model: str,
+        *,
+        api_base: str = "",
+        api_key: str = "",
+        enable_thinking: bool = False,
+    ) -> None:
         provider = provider.strip().lower()
         if provider not in {"anthropic", "openai", "qwen"}:
             raise LLMError("DISPUTE_LLM_PROVIDER must be anthropic, openai or qwen")
@@ -149,9 +173,61 @@ class LiteLLMProvider:
         self.provider = provider
         self.model = model
         self.api_base = api_base
+        self.api_key = api_key
+        self.enable_thinking = enable_thinking
+        if provider == "qwen" and not api_base:
+            raise LLMError("DISPUTE_LLM_BASE_URL is required for hosted Qwen")
+        if provider == "qwen" and not api_key:
+            raise LLMError("DISPUTE_LLM_API_KEY is required for hosted Qwen")
         self.name = f"{provider}:{model}"
 
+    @staticmethod
+    def _clear_category(complaint: str) -> DisputeType | None:
+        """Route explicit phrases without asking a generative model to guess."""
+        text = complaint.lower()
+        phrase_groups = (
+            (
+                DisputeType.SERVICE_NOT_DELIVERED,
+                (
+                    "service not delivered", "service was not delivered",
+                    "did not receive the service", "never received the service",
+                    "merchant did not provide", "item never arrived", "order never arrived",
+                    "booking was not provided", "appointment never happened",
+                ),
+            ),
+            (
+                DisputeType.PROCESSING_ERROR,
+                (
+                    "duplicate", "charged twice", "charged me twice", "debited twice", "wrong amount",
+                    "wrong currency", "wrong receiver", "missing credit", "ghost debit",
+                    "not received",
+                ),
+            ),
+            (
+                DisputeType.FALSELY_FROZEN_ACCOUNT,
+                ("account frozen", "account freeze", "account restricted", "unfreeze"),
+            ),
+            (
+                DisputeType.FALSELY_FLAGGED_PAYMENT,
+                ("payment held", "payment flagged", "payment rejected", "falsely flagged"),
+            ),
+            (
+                DisputeType.UNAUTHORIZED_PAYMENT,
+                (
+                    "did not authorize", "didn't authorize", "did not make this payment",
+                    "payment is not mine", "stolen card", "account takeover",
+                ),
+            ),
+        )
+        for category, phrases in phrase_groups:
+            if any(phrase in text for phrase in phrases):
+                return category
+        return None
+
     def classify(self, request: dict[str, Any], *, timeout_s: float) -> DisputeType:
+        clear = self._clear_category(str(request.get("complaint", "")))
+        if clear is not None:
+            return clear
         if request.get("claimed_type"):
             # The LLM still validates the supplied category instead of trusting UI text.
             allowed = [kind.value for kind in DisputeType]
@@ -160,7 +236,16 @@ class LiteLLMProvider:
         prompt = {
             "role": "user",
             "content": json.dumps({
-                "instruction": "Classify this dispute. Return JSON only with one field: dispute_type.",
+                "instruction": (
+                    "Classify this payment dispute. Return JSON only with one field: "
+                    "dispute_type. A duplicate debit, wrong amount/recipient/currency, or "
+                    "missing credit is PROCESSING_ERROR. A denied authorization is "
+                    "UNAUTHORIZED_PAYMENT. A legitimate payment blocked by risk controls is "
+                    "FALSELY_FLAGGED_PAYMENT. An account restriction is "
+                    "FALSELY_FROZEN_ACCOUNT. A completed payment where the merchant, seller, "
+                    "or provider did not supply the purchased goods or service is "
+                    "SERVICE_NOT_DELIVERED."
+                ),
                 "allowed": allowed,
                 "request": request,
             }),
@@ -193,6 +278,12 @@ class LiteLLMProvider:
                 kwargs.update(tools=tools, tool_choice="auto")
             if self.api_base:
                 kwargs["api_base"] = self.api_base
+            if self.api_key:
+                kwargs["api_key"] = self.api_key
+            if self.provider == "qwen" and self.enable_thinking:
+                kwargs["extra_body"] = {
+                    "chat_template_kwargs": {"enable_thinking": True}
+                }
             response = litellm.completion(**kwargs)
         except Exception as exc:
             raise LLMError(f"{self.provider} call failed: {type(exc).__name__}") from exc
@@ -215,5 +306,8 @@ def production_llm_provider() -> LiteLLMProvider:
         os.environ.get("DISPUTE_LLM_PROVIDER", ""),
         os.environ.get("DISPUTE_LLM_MODEL", ""),
         api_base=os.environ.get("DISPUTE_LLM_BASE_URL", ""),
+        api_key=os.environ.get("DISPUTE_LLM_API_KEY", ""),
+        enable_thinking=os.environ.get("DISPUTE_LLM_ENABLE_THINKING", "false").lower()
+        in {"1", "true", "yes"},
     )
 

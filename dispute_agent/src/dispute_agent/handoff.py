@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from dispute_agent.contracts import (
     AccountSnapshot,
     CaseSnapshot,
+    DeliverySnapshot,
     DisputeRequest,
     DisputeType,
     LedgerSnapshot,
@@ -97,6 +98,7 @@ def snapshot_from_handoff(
     ledger: LedgerSnapshot,
     risk: RiskSnapshot,
     authorized_complainants: tuple[str, ...],
+    delivery: DeliverySnapshot | None = None,
 ) -> CaseSnapshot:
     """Create the read-only case snapshot after upstream tools fetch missing facts.
 
@@ -119,6 +121,7 @@ def snapshot_from_handoff(
         accounts=(sender_account, receiver),
         ledger=ledger,
         risk=risk,
+        delivery=delivery or DeliverySnapshot(),
         authorized_complainants=authorized_complainants,
     )
 

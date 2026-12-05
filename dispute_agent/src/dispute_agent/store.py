@@ -44,6 +44,10 @@ class ReadOnlyCaseStore:
         self.payment(run_id, payment_id)
         return self._snapshot.risk.model_copy(deep=True)
 
+    def delivery(self, run_id: str, payment_id: str):
+        self.payment(run_id, payment_id)
+        return self._snapshot.delivery.model_copy(deep=True)
+
     def is_authorized_complainant(self, run_id: str, payment_id: str, complainant_id: str) -> bool:
         self.payment(run_id, payment_id)
         return complainant_id in self._snapshot.authorized_complainants

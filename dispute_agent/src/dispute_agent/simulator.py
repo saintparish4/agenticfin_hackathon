@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from dispute_agent.contracts import (
     AccountSnapshot,
     CaseSnapshot,
     Decision,
+    DeliverySnapshot,
     DisputeDecision,
     DisputeRequest,
     DisputeType,
@@ -31,7 +33,9 @@ def _merged(base: dict[str, Any], override: dict[str, Any] | None) -> dict[str, 
 def build_case(raw: dict[str, Any]) -> tuple[DisputeRequest, CaseSnapshot]:
     kind = DisputeType(raw["dispute_type"])
     payment_status = "EXECUTED" if kind in (
-        DisputeType.UNAUTHORIZED_PAYMENT, DisputeType.PROCESSING_ERROR
+        DisputeType.UNAUTHORIZED_PAYMENT,
+        DisputeType.PROCESSING_ERROR,
+        DisputeType.SERVICE_NOT_DELIVERED,
     ) else "HELD"
     payment = PaymentSnapshot.model_validate(_merged({
         "run_id": "sim-run",
@@ -71,6 +75,13 @@ def build_case(raw: dict[str, Any]) -> tuple[DisputeRequest, CaseSnapshot]:
             "verified_patterns": [],
             "detail": "",
         }, raw.get("risk"))),
+        delivery=DeliverySnapshot.model_validate(_merged({
+            "status": "INCOMPLETE",
+            "evidence_verified": False,
+            "promised_by": None,
+            "delivered_at": None,
+            "detail": "",
+        }, raw.get("delivery"))),
         authorized_complainants=tuple(raw.get("authorized_complainants", ["agent-a", "agent-b"])),
     )
     request = DisputeRequest(
@@ -85,8 +96,47 @@ def build_case(raw: dict[str, Any]) -> tuple[DisputeRequest, CaseSnapshot]:
     return request, snapshot
 
 
-def load_scenarios(path: Path = SCENARIOS_PATH) -> list[dict[str, Any]]:
+def load_scenario_templates(path: Path = SCENARIOS_PATH) -> list[dict[str, Any]]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def expand_scenarios(templates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Create three presentation/data variants of every reviewed case template."""
+    expanded: list[dict[str, Any]] = []
+    variants = (
+        ("base", lambda complaint: complaint),
+        (
+            "detailed",
+            lambda complaint: (
+                f"Customer statement: {complaint} Please check the internal records, "
+                "applicable policy, and explain the result."
+            ),
+        ),
+        (
+            "formal",
+            lambda complaint: (
+                f"Formal dispute request. {complaint} I request an evidence-based review."
+            ),
+        ),
+    )
+    for template_index, template in enumerate(templates):
+        for variant_index, (suffix, rewrite) in enumerate(variants):
+            row = deepcopy(template)
+            if suffix != "base":
+                row["id"] = f"{template['id']}-{suffix}"
+                row["description"] = f"{template['description']} ({suffix} wording)"
+                row["complaint"] = rewrite(template["complaint"])
+                payment = dict(row.get("payment", {}))
+                payment.setdefault(
+                    "amount_cents", 10_000 + template_index * 101 + variant_index
+                )
+                row["payment"] = payment
+            expanded.append(row)
+    return expanded
+
+
+def load_scenarios(path: Path = SCENARIOS_PATH) -> list[dict[str, Any]]:
+    return expand_scenarios(load_scenario_templates(path))
 
 
 @dataclass(frozen=True)
