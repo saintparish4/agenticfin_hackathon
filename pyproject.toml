@@ -7,10 +7,12 @@ dependencies = [
   "pydantic>=2.7",
   "langgraph>=0.2",
   "filelock>=3.12",
+  "dspy>=3.4,<3.5",
 ]
 
 [project.optional-dependencies]
 live = ["litellm>=1.40"]
+sim = ["openai>=1.40"]
 persistence = ["pymongo>=4.6", "langgraph-checkpoint-mongodb>=0.1"]
 dev = ["pytest>=8"]
 
