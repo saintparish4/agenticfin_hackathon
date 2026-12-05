@@ -1,0 +1,5 @@
+.env
+ragas_dataset.jsonl
+__pycache__/
+*.pyc
+.pytest_cache/
