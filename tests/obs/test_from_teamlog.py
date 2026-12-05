@@ -318,3 +318,17 @@ def test_the_dashboard_scores_disputes_and_shows_the_exchange_behind_the_one_tha
     at.selectbox(key="pick").select("D-2  (keep_frozen)").run()
     text = " ".join(m.value for m in at.markdown)
     assert "Dispute outcome (D-2): keep_frozen" in text and "the claim is false" in text and "D-4" not in text
+
+
+def test_a_wall_clock_set_back_mid_run_is_reported_and_does_not_reorder_what_happened(tmp_path):
+    rows = run_rows()
+    for r in rows[8:]:  # the clock loses 25 s just before milo pays cass back, the hop that closes the cycle
+        r["recorded_at_ns"] -= 25 * NS
+    _, events = write(tmp_path, convert(rows, True, new_state())[0])
+    (step,) = [e for e in events if e.rule == "clock_step"]
+    assert "stepped back 18.000 s at seq 9" in step.reason  # the row above was stamped 23 s, this one 5 s
+    assert [e.t_start_ns // NS for e in events if e.kind == "tx_sent"] == [10, 20, 23]
+    assert not [c.name for c in invariants.check_all(events) if c.ok is False]
+    jitter = run_rows()
+    jitter[2]["recorded_at_ns"] -= 2 * NS + 5_000  # stamped 5 microseconds before the row above it: not a step
+    assert not [f for f in convert(jitter, True, new_state())[0] if f.get("rule") == "clock_step"]

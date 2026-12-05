@@ -28,6 +28,14 @@ component "llm", so its time is reported apart from the investigator's.
 A risk decision from an older log with no timing spans transaction.received
 to risk.decision instead.
 
+Clock steps. recorded_at_ns is the wall clock, and a wall clock can be set
+back mid-run (a time sync, a VM resuming). File order is the order things
+happened in, so when a row is stamped more than CLOCK_STEP_NS before the row
+above it, that row and every later one are shifted forward by the step. The
+step is written as its own event (rule "clock_step"), never applied silently:
+without the shift, "before" and "after" in the invariant checks would be
+judged on a clock that jumped.
+
 Disputes. One upstream qwen.call is one model attempt and its validation, so
 it becomes two events: an llm_call (component "qwen", with the request and
 the raw response as logged) and the validation that judged it. The shared
@@ -53,11 +61,12 @@ COMPONENT = {"simulator": "simulator", "risk_payment": "risk", "risk_worker": "r
              "dispute_stub": "dispute", "dispute_agent": "dispute"}
 DECISION = {"APPROVED": "approve", "REJECTED": "reject", "HELD": "hold"}
 VALIDATION = {"validation_passed": "valid", "validation_failed": "invalid"}
+CLOCK_STEP_NS = 10_000_000  # two threads may stamp a few microseconds out of order; that is not a step
 
 
 def new_state() -> dict:
     """What convert() must remember between polls of a run that is still being written."""
-    return {"seq": {}, "received_at": {}, "accounts": {}, "ended": False}
+    return {"seq": {}, "received_at": {}, "accounts": {}, "ended": False, "last_t": 0, "shift": 0}
 
 
 def _label(rows: list[dict], start: int, tx: str | None) -> dict | None:
@@ -81,6 +90,15 @@ def convert(rows: list[dict], final: bool, state: dict) -> tuple[list[dict], int
         label = _label(rows, i + 1, tx) if what == "transaction.sent" else None
         if what == "transaction.sent" and label is None and not final:
             return out, i
+
+        t += state["shift"]
+        if state["last_t"] - t > CLOCK_STEP_NS:
+            step = state["last_t"] - t
+            state["shift"], t = state["shift"] + step, t + step
+            out.append({"component": "obs", "kind": "step", "rule": "clock_step", "t_start_ns": t, "t_end_ns": t,
+                        "reason": f"upstream wall clock stepped back {step / 1e9:.3f} s at seq {r['seq']}; "
+                                  "this and later events are shifted forward to keep file order"})
+        state["last_t"] = max(state["last_t"], t)
 
         expected = state["seq"].get(r["pid"], r["seq"])
         if r["seq"] != expected:
