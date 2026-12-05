@@ -27,3 +27,12 @@ services:
         value: "3"
       - key: OPENROUTER_API_KEY
         sync: false
+      # Optional, and set in Render like the key above. With both set, the simulator runs kept in
+      # that MongoDB database are copied into runs/ at start (obs.from_mongo).
+      - key: RISK_MONGODB_URI
+        sync: false
+      - key: RISK_MONGODB_DATABASE
+        sync: false
+      # The run id a new tab opens on, e.g. a run from that database. Left empty: the newest run.
+      - key: OBS_OPEN_RUN
+        sync: false

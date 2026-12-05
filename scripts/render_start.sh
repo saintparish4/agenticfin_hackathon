@@ -17,6 +17,10 @@
 #   LIVE_PAUSE_S      seconds between runs (default 60)
 #   LIVE_SEED         seed of the first run (default 7); each later run adds one
 #   LIVE_SIM_ARGS     extra simulator flags, e.g. "--compromises-per-day 3"
+#
+# With RISK_MONGODB_URI and RISK_MONGODB_DATABASE set, the simulator runs kept in that database are
+# copied into runs/ before anything else (obs.from_mongo), so the dashboard shows them beside the
+# live ones. OBS_OPEN_RUN names the run id a new tab opens on; without it that is the newest run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONUNBUFFERED=1  # a traceback reaches runs/<run id>.log when it happens, not when the process exits
@@ -32,6 +36,16 @@ if [ "$POLICY" = openrouter ] && [ -z "${OPENROUTER_API_KEY:-}${OPENAI_API_KEY:-
   exit 1
 fi
 mkdir -p runs
+
+# A failed copy must not stop the demo. What it printed stays in runs/mongo-export.log, which the
+# dashboard's debug page shows as a run that started and logged nothing.
+if [ -n "${RISK_MONGODB_URI:-}" ] && [ -n "${RISK_MONGODB_DATABASE:-}" ]; then
+  if python -m obs.from_mongo > runs/mongo-export.log 2>&1; then
+    cat runs/mongo-export.log; rm runs/mongo-export.log
+  else
+    cat runs/mongo-export.log >&2
+  fi
+fi
 
 pipeline() {
   local i id follower status
