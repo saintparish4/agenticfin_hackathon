@@ -86,12 +86,12 @@ class BankOps:
             self.notify(rec.sender, f"Your held payment {rec.payment_id} to {rec.receiver} ({dollars(rec.amount_cents)}) "
                                     "was REJECTED after a risk investigation (AML-002). No money moved.", True)
             if self.rng.random() < self.cfg.freeze_after_enforced_reject:
-                self.freeze(subject, f"verified risk patterns on {rec.payment_id}", verified)
+                self.freeze(subject, f"verified risk patterns on {rec.payment_id}", verified, rec.payment_id)
         else:
             self.notify(rec.sender, f"Your payment {rec.payment_id} to {rec.receiver} ({dollars(rec.amount_cents)}) "
                                     "remains HELD after review. No money moved.", False)
             if self.rng.random() < self.cfg.freeze_after_maintained_hold:
-                self.freeze(subject, f"unresolved risk signals on {rec.payment_id}", verified)
+                self.freeze(subject, f"unresolved risk signals on {rec.payment_id}", verified, rec.payment_id)
             lo, hi = self.cfg.stale_hold_review_h
             at = self.clock() + timedelta(hours=self.rng.uniform(lo, hi))
             self.schedule(at, "stale-hold review", lambda pid=rec.payment_id: self._close_stale(pid))
@@ -122,14 +122,15 @@ class BankOps:
 
     # ---------------------------------------------------------- restrictions
 
-    def freeze(self, agent_id: str, reason: str, evidence_ids: list[str]) -> None:
+    def freeze(self, agent_id: str, reason: str, evidence_ids: list[str], payment_id: str | None = None) -> None:
         if self.rail.account_status(agent_id) != "ACTIVE":
             return
         cleared = self.cleared.get(agent_id)
         if cleared and self.clock() - cleared < timedelta(hours=self.cfg.cleared_grace_h):
             return
         rid = self.service.restrict_account(run_id=self.run_id, account_id=self.rail.accounts[agent_id],
-                                            reason=reason, evidence_ids=evidence_ids, caller=self.reviewer)
+                                            reason=reason, evidence_ids=evidence_ids, caller=self.reviewer,
+                                            payment_id=payment_id)
         self.rail.invalidate()
         self.freezes.append({"agent": agent_id, "restriction_id": rid, "reason": reason,
                              "at": self.clock().isoformat(), "role": self.rail.roles[agent_id]})

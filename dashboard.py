@@ -110,9 +110,22 @@ def render_trace(events: list[Event], tx: str) -> None:
                 st.success(f"Validation, attempt {e.attempt or 1}: **valid**")
             else:
                 st.warning(f"Validation, attempt {e.attempt or 1}: **invalid** ({e.reason}). Retry follows if allowed.")
+    claim = {e.dispute_id: e.truth for _, e in rows if e.kind == "dispute_filed" and e.truth is not None}
     for _, e in rows:  # outcomes last: a parent span sorts before the calls it contains
         if e.kind == "dispute_decision":
-            st.markdown(f"**Dispute outcome: {e.decision}**. {e.reason or ''}")
+            label = {True: " Simulator's label: the claim is true.", False: " Simulator's label: the claim is false.",
+                     None: ""}[claim.get(e.dispute_id)]
+            st.markdown(f"**Dispute outcome{f' ({e.dispute_id})' if e.dispute_id else ''}: {e.decision}**. "
+                        f"{e.reason or ''}{label}")
+
+
+def matrix(col, title: str, m: dict, truth: tuple[str, str], said: tuple[str, str]) -> None:
+    col.subheader(f"Confusion matrix ({title})")
+    col.dataframe([{"": f"truth: {truth[0]}", said[0]: m["tp"], said[1]: m["fn"]},
+                   {"": f"truth: {truth[1]}", said[0]: m["fp"], said[1]: m["tn"]}], width="stretch")
+    col.dataframe([{"rate": "precision", **rate(m["precision"], m["tp"], m["tp"] + m["fp"])},
+                   {"rate": "recall", **rate(m["recall"], m["tp"], m["tp"] + m["fn"])},
+                   {"rate": "false positive rate", **rate(m["fpr"], m["fp"], m["fp"] + m["tn"])}], width="stretch")
 
 
 @st.fragment(run_every=1.0 if follow else None)
@@ -152,14 +165,17 @@ def view() -> None:
     if not n["labelled"]:
         st.caption("No transaction in this log carries a ground-truth label, so every agent counts as clean "
                    "and these rates say nothing yet.")
-    for col, title, m, yes, no in ((left, "agents", c, "frozen", "not frozen"),
-                                   (right, "payments", h["confusion_tx"], "held or rejected", "approved")):
-        col.subheader(f"Confusion matrix ({title})")
-        col.dataframe([{"": "truth: fraud", yes: m["tp"], no: m["fn"]},
-                       {"": "truth: clean", yes: m["fp"], no: m["tn"]}], width="stretch")
-        col.dataframe([{"rate": "precision", **rate(m["precision"], m["tp"], m["tp"] + m["fp"])},
-                       {"rate": "recall", **rate(m["recall"], m["tp"], m["tp"] + m["fn"])},
-                       {"rate": "false positive rate", **rate(m["fpr"], m["fp"], m["fp"] + m["tn"])}], width="stretch")
+    matrix(left, "agents", c, ("fraud", "clean"), ("frozen", "not frozen"))
+    matrix(right, "payments", h["confusion_tx"], ("fraud", "clean"), ("held or rejected", "approved"))
+    d = h["disputes"]
+    if d["decided"] or d["undecided"]:
+        left, right = st.columns(2)
+        matrix(left, "disputes", h["confusion_disputes"], ("claim true", "claim false"), ("upheld", "denied"))
+        right.subheader("Dispute outcomes")
+        right.dataframe([{"disputes": name.replace("_", " "), "count": d[name]} for name in d], width="stretch")
+        right.caption("The matrix holds disputes that carry a ground-truth label and were upheld or denied. "
+                      "Human review and undecided disputes are counted here and left out of it."
+                      + ("" if d["labelled"] else " No dispute in this log carries a label, so the matrix is empty."))
     left, right = st.columns(2)
     left.subheader("Time to detect")
     left.markdown(f"**{t['detected']} of {t['rings']}** rings detected. Median **{t['tx_median']}** hops, max "

@@ -105,8 +105,8 @@ def run(seed: int = 7, n_agents: int = 100, n_tx: int = 2000, n_rings: int = 8,
                      reason=None if ok else f"model said amount {said}, record says {amount}")
                 if ok:
                     break
-            d.update(decision="resolved" if ok else "escalated", reason=f"validated on attempt {attempt}" if ok
-                     else "model output failed validation twice")
+            d.update(decision="approve_dispute" if ok else "human_review",
+                     reason=f"validated on attempt {attempt}" if ok else "model output failed validation twice")
 
     emit("simulator", "run_start", attrs={"seed": seed, "n_agents": n_agents, "balances": dict(bal)})
     for i, (src, dst, amount, truth, ring_id) in enumerate(plan):

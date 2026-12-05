@@ -7,7 +7,7 @@ from helpers import ev
 from streamlit.testing.v1 import AppTest
 
 import verify
-from obs import configure, emit, invariants, metrics
+from obs import configure, emit, invariants, metrics, provenance
 from obs.events import read_events
 from obs.from_teamlog import balances, convert, export, new_state
 
@@ -117,7 +117,7 @@ def test_an_unknown_decision_or_component_and_a_lost_upstream_event_all_turn_the
         if damage == "decision":
             rows[2]["decision"] = "ESCALATED"
         elif damage == "component":
-            rows[12]["component"] = "dispute_agent"
+            rows[12]["component"] = "settlement_agent"
         else:
             del rows[12]
         (tmp_path / damage).mkdir()
@@ -174,3 +174,147 @@ def test_the_dashboard_renders_a_converted_run_with_both_matrices_and_the_held_p
     at.selectbox(key="group").select("Flagged cycles").run()
     text = " ".join(m.value for m in at.markdown)
     assert "Rule that fired: `AML-001`" in text and "Flagged cycle" in text and "Dispute outcome" in text
+
+
+def test_a_restriction_that_names_its_payment_gives_the_fraud_scheme_a_time_to_detect(tmp_path):
+    rows = run_rows()
+    rows[14]["transaction_id"] = "p3"  # account.restricted, as the gateway now logs it
+    _, events = write(tmp_path, convert(rows, True, new_state())[0])
+    (ring,) = metrics.ttd_rows(events)
+    assert (ring["ring_id"], ring["hops"], ring["tx"], ring["detected_by"]) == ("layering", 2, 2, "p3")
+    assert ring["ns"] == (42 - 20) * NS  # first layering hop sent at 20 s, account restricted at 42 s
+    assert verify.headline(verify.load(str(tmp_path / "run.jsonl"))) == metrics.headline(events)
+
+
+def test_the_gateway_logs_the_payment_behind_a_restriction_and_still_works_without_one(service, reviewer, admin):
+    from agentcircuit.contracts import Account
+    from agentcircuit.shared.observability import capture_events
+
+    for name in ("a", "b"):
+        service.open_account(Account(run_id="run-1", account_id=name, agent_id=f"agent-{name}", currency="USD",
+                                     balance_cents=1000), caller=admin)
+    with capture_events() as log:
+        service.restrict_account(run_id="run-1", account_id="a", reason="x", evidence_ids=[], caller=reviewer,
+                                 payment_id="pay-123")
+        service.restrict_account(run_id="run-1", account_id="b", reason="x", evidence_ids=[], caller=reviewer)
+    assert [e["transaction_id"] for e in log if e["event_type"] == "account.restricted"] == ["pay-123", None]
+
+
+def test_measured_start_and_end_become_spans_and_model_time_is_reported_apart(tmp_path):
+    rows = run_rows()
+    rows[10].update(start_ns=500, end_ns=500 + NS // 2)  # p3's risk.decision: measured, so it wins over received
+    rows[12].update(start_ns=10, end_ns=10 + 3 * NS)  # a tool call
+    rows.insert(12, row(13, "investigation.node", "COMPLETED", "p3", 39, "risk_investigator",
+                        data={"node": "model"}, start_ns=7, end_ns=7 + 4 * NS))
+    for seq, r in enumerate(rows, start=1):
+        r["seq"] = seq
+    _, events = write(tmp_path, convert(rows, True, new_state())[0])
+    lat = metrics.headline(events)["latency_ns"]
+    assert lat["llm"] == {"n": 1, "p50": 4 * NS, "p95": 4 * NS, "p99": 4 * NS}
+    assert lat["investigator"]["p50"] == 3 * NS
+    assert lat["risk"] == {"n": 3, "p50": 2 * NS, "p95": 2 * NS, "p99": 2 * NS}  # two unmeasured, one 0.5 s
+    held = next(e for e in events if e.kind == "tx_decision" and e.tx_id == "p3")
+    assert held.t_end_ns - held.t_start_ns == NS // 2 and held.t_end_ns == 33 * NS
+
+
+def test_the_gateway_and_investigator_log_how_long_their_work_took(service, admin, clock, events):
+    from conftest import RUN, open_accounts, pay
+
+    open_accounts(service, admin, ["a", "b"])
+    pay(service, clock, "a", "b", 100)
+    (decision,) = [e for e in events if e["event_type"] == "risk.decision"]
+    assert decision["run_id"] == RUN and 0 < decision["end_ns"] - decision["start_ns"] < NS
+    assert all(e["start_ns"] is None for e in events if e["event_type"] != "risk.decision")
+
+
+def qwen(seq, attempt, passed, at, **data):
+    """One model attempt as the dispute agent logs it: the exchange, its validation and its timing."""
+    errors = [] if passed else ["Unknown policy ID", "Refund exceeds original payment"]
+    body = {"attempt": attempt, "retry_count": attempt - 1, "request": {"model": "qwen-max", "messages": "[OMITTED]"},
+            "raw_response": '{"recommended_decision": "refund_payment"}', "error": None,
+            "validation": {"passed": passed, "errors": errors}, **data}
+    return row(seq, "qwen.call", "validation_passed" if passed else "validation_failed", "p1", at, "dispute_agent",
+               dispute_id="D-1", start_ns=1000, end_ns=1000 + 2 * NS, data=body)
+
+
+def dispute_rows():
+    """D-1: a true claim about payment p1, taken by the dispute agent: one failed model attempt, a retry,
+    a refund. D-2 and D-4 have no payment behind them and get the same answer. D-3 is still open."""
+    def filed(seq, dispute, valid, at, tx=None):
+        return row(seq, "ground_truth.label", "LABEL", tx, at, "simulator", dispute_id=dispute,
+                   trace_id=f"tr-{tx or dispute}", data={"kind": "dispute", "claim_valid": valid})
+
+    def decided(seq, dispute, word, at, tx=None, component="dispute_stub"):
+        return row(seq, "dispute.final_decision", word, tx, at, component, dispute_id=dispute,
+                   trace_id=f"tr-{tx or dispute}")
+
+    return payment(1, "p1", "a", "b", "APPROVED", 10) + [
+        filed(5, "D-1", True, 20, "p1"), qwen(6, 1, False, 23), qwen(7, 2, True, 26),
+        decided(8, "D-1", "refund_payment", 27, "p1", "dispute_agent"),
+        filed(9, "D-2", False, 30), decided(10, "D-2", "keep_frozen", 31),
+        filed(11, "D-3", True, 32),
+        filed(12, "D-4", True, 33), decided(13, "D-4", "keep_frozen", 34),
+        row(14, "run.summary", "SUMMARY", None, 60, "simulator"),
+    ]
+
+
+def test_each_dispute_is_scored_against_the_simulators_label_and_both_recomputes_agree(tmp_path):
+    path, events = write(tmp_path, convert(dispute_rows(), True, new_state())[0])
+    h = metrics.headline(events)
+    assert h["disputes"] == {"decided": 3, "upheld": 1, "denied": 2, "human_review": 0, "labelled": 3, "undecided": 1}
+    assert [h["confusion_disputes"][k] for k in ("tp", "fp", "fn", "tn")] == [1, 0, 1, 1]  # D-1, none, D-4, D-2
+    assert verify.headline(verify.load(path)) == h
+    assert not [c.name for c in invariants.check_all(events) if c.ok is False]
+
+
+def test_a_qwen_call_becomes_the_model_exchange_and_the_validation_that_judged_it(tmp_path):
+    _, events = write(tmp_path, convert(dispute_rows(), True, new_state())[0])
+    calls = [e for e in events if e.kind == "llm_call"]
+    checks = [e for e in events if e.kind == "validation"]
+    assert [(e.component, e.attempt, e.dispute_id, e.t_end_ns - e.t_start_ns) for e in calls] == [
+        ("qwen", 1, "D-1", 2 * NS), ("qwen", 2, "D-1", 2 * NS)]
+    assert calls[0].request == {"model": "qwen-max", "messages": "[OMITTED]"}
+    assert calls[0].response == '{"recommended_decision": "refund_payment"}' and "request" not in calls[0].attrs["data"]
+    assert [(e.decision, e.attempt, e.reason) for e in checks] == [
+        ("invalid", 1, "Unknown policy ID; Refund exceeds original payment"), ("valid", 2, None)]
+    assert [e.parent_id for e in checks] == [e.span_id for e in calls]
+    lat = metrics.headline(events)["latency_ns"]
+    assert lat["qwen"] == {"n": 2, "p50": 2 * NS, "p95": 2 * NS, "p99": 2 * NS} and "dispute" not in lat
+
+
+def test_a_qwen_call_logged_without_a_body_says_so_and_an_unknown_validation_word_turns_the_log_red(tmp_path):
+    rows = dispute_rows()
+    del rows[5]["data"]["request"]
+    rows[6]["decision"] = "COMPLETED"  # a real upstream word, but not one a validation can end in
+    _, events = write(tmp_path, convert(rows, True, new_state())[0])
+    assert [e.request for e in events if e.kind == "llm_call"][0] == {"logged_upstream": False}
+    checks = {c.name: c.ok for c in invariants.check_all(events)}
+    assert checks["log is complete and well-formed"] is False
+
+
+def test_the_picker_lists_every_dispute_under_its_own_id_and_opens_only_its_own_events(tmp_path):
+    _, events = write(tmp_path, convert(dispute_rows(), True, new_state())[0])
+    picks = provenance.groups(events, [])["Disputes"]
+    assert picks == {"D-1  (refund_payment, retried)": "p1", "D-2  (keep_frozen)": "tr-D-2",
+                     "D-4  (keep_frozen)": "tr-D-4"}
+    assert [(e.kind, e.dispute_id) for _, e in provenance.trace(events, "tr-D-2")] == [
+        ("dispute_filed", "D-2"), ("dispute_decision", "D-2")]
+    assert provenance.trace(events, None) == []
+    lone = ev("freeze", agents=["x"], trace_id="tr-9")  # a restriction that names no payment
+    assert provenance.groups([lone], [])["Frozen agents"] == {"x  (frozen by no single payment)": "tr-9"}
+
+
+def test_the_dashboard_scores_disputes_and_shows_the_exchange_behind_the_one_that_is_picked(tmp_path, monkeypatch):
+    write(tmp_path, convert(dispute_rows(), True, new_state())[0])
+    monkeypatch.setenv("OBS_RUNS_DIR", str(tmp_path))
+    at = AppTest.from_file("../../dashboard.py", default_timeout=30).run()
+    assert not at.exception and not at.error
+    assert [s.value for s in at.subheader][2:4] == ["Confusion matrix (disputes)", "Dispute outcomes"]
+    at.selectbox(key="group").select("Disputes").run()
+    at.selectbox(key="pick").select("D-1  (refund_payment, retried)").run()
+    text = " ".join(m.value for m in at.markdown)
+    assert len(at.expander) == 2 and any("Unknown policy ID" in w.value for w in at.warning)
+    assert "Dispute outcome (D-1): refund_payment" in text and "the claim is true" in text
+    at.selectbox(key="pick").select("D-2  (keep_frozen)").run()
+    text = " ".join(m.value for m in at.markdown)
+    assert "Dispute outcome (D-2): keep_frozen" in text and "the claim is false" in text and "D-4" not in text
