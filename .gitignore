@@ -5,5 +5,7 @@ __pycache__/
 *.jsonl
 *.jsonl.lock
 .env
+*.db.json
+*.run.json
 runs/
 .terraform/

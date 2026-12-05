@@ -202,3 +202,68 @@ def test_tools_node_audit_has_attempt(service, repo, admin, clock, events):
 
 def test_claim_returns_none_when_queue_empty(repo, clock):
     assert hold_queue.claim(repo, run_id=RUN, worker_id="w", now=clock(), lease_for=timedelta(minutes=1)) is None
+
+
+def test_prompt_lists_policy_catalog_and_pattern_rule():
+    from agentcircuit.risk_payment.policy import POLICY_CATALOG
+    from agentcircuit.risk_payment.workflow import SYSTEM_PROMPT
+
+    for pid in POLICY_CATALOG:
+        assert pid in SYSTEM_PROMPT
+    assert "NOT policy IDs" in SYSTEM_PROMPT
+    assert "exact `pattern` value" in SYSTEM_PROMPT
+
+
+def test_fenced_json_report_is_accepted_but_unknown_policy_is_not():
+    from agentcircuit.risk_payment.reports import validate_report
+
+    body = {"summary": "s", "findings": [], "recommendation": "MAINTAIN_HOLD"}
+    assert validate_report("```json\n" + json.dumps(body) + "\n```", {}).passed
+    assert validate_report("```\n" + json.dumps(body) + "\n```", {}).passed
+    assert not validate_report("note: " + json.dumps(body), {}).passed
+    bad = {"summary": "s", "recommendation": "MAINTAIN_HOLD", "findings": [
+        {"pattern": "cycle", "evidence_ids": ["x"], "policy_ids": ["FLAGGED_RELATIONSHIP"]}]}
+    errors = validate_report(json.dumps(bad), {}).errors
+    assert any("unknown policy: FLAGGED_RELATIONSHIP" in e for e in errors)
+
+
+def test_correction_message_lists_valid_policy_ids(service, repo, admin, clock):
+    from agentcircuit.risk_payment.policy import POLICY_CATALOG
+
+    d = make_single_pattern_hold(service, admin, clock)
+    bad = json.dumps({"summary": "s", "recommendation": "MAINTAIN_HOLD", "findings": [
+        {"pattern": "p", "evidence_ids": ["nope"], "policy_ids": ["NOPE"]}]})
+    seen = []
+
+    class Recording(MockModelProvider):
+        def complete(self, messages, tools, *, timeout_s):
+            seen.append(list(messages))
+            return super().complete(messages, tools, timeout_s=timeout_s)
+
+    model = Recording(script=[ModelResponse(content=bad), ModelResponse(content=bad)])
+    result = process_one(repository=repo, investigator=investigator(repo, clock, model=model),
+                         run_id=RUN, worker_id="w1", clock=clock)
+    assert result.action == "MAINTAIN_HOLD" and result.status == "INCOMPLETE"
+    assert status(repo, d.payment_id)[0] == "HELD"
+    correction = json.loads(seen[1][-1]["content"])
+    assert correction["valid_policy_ids"] == sorted(POLICY_CATALOG)
+    assert correction["issued_evidence_ids"] == []
+
+
+def test_langgraph_receives_user_description_as_unverified_context(service, repo, admin, clock):
+    d = make_single_pattern_hold(service, admin, clock)
+    seen = []
+
+    class Recording(MockModelProvider):
+        def complete(self, messages, tools, *, timeout_s):
+            seen.append(json.loads(messages[1]["content"]))
+            return super().complete(messages, tools, timeout_s=timeout_s)
+
+    inv = Investigator(
+        repository=repo, model=Recording(), registry=ToolRegistry.load(),
+        checkpointer=create_checkpointer("memory"), clock=clock,
+        user_description="Customer disputes the risk flag",
+    )
+    process_one(repository=repo, investigator=inv, run_id=RUN, worker_id="w1", clock=clock)
+    assert seen[0]["user_description"] == "Customer disputes the risk flag"
+    assert seen[0]["user_description_trust"].startswith("UNVERIFIED")
