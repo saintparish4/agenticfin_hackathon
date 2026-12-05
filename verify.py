@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Recompute every headline number from the raw log, sharing no code with obs/.
+
+Standard library only, plain dicts, written separately from obs/metrics.py on
+purpose: two implementations that agree are evidence, one implementation
+checked against itself is not. tests/test_verify.py and the dashboard both
+assert that this file's headline() equals obs.metrics.headline().
+
+    python verify.py runs/a.jsonl                 # print the numbers
+    python verify.py runs/a.jsonl runs/b.jsonl    # seeded replay: exit 1 if they differ
+
+The replay comparison covers counts and decisions only. Latencies are wall
+time and legitimately differ between two runs of the same seed.
+"""
+
+import hashlib
+import json
+import math
+import sys
+
+BAD_LINE = {"kind": "obs_error", "component": "obs", "t_start_ns": 0, "t_end_ns": 0}
+
+
+def load(path):
+    rows = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.endswith("\n"):
+                break  # half-written last line of a run still in progress
+            if line.strip():
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    rows.append(dict(BAD_LINE))
+    return rows
+
+
+def wilson(k, n):
+    if n == 0:
+        return None
+    z = 1.96
+    centre = (k + z * z / 2) / (n + z * z)
+    half = z / (n + z * z) * math.sqrt(k * (n - k) / n + z * z / 4)
+    return [round(k / n, 6), round(max(0.0, centre - half), 6), round(min(1.0, centre + half), 6)]
+
+
+def nearest_rank(values, q):
+    values = sorted(values)
+    for i, v in enumerate(values, start=1):
+        if i * 100 >= q * len(values):
+            return v
+
+
+def median(values):
+    if not values:
+        return None
+    values = sorted(values)
+    mid = len(values) // 2
+    return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+
+
+def headline(rows):
+    sent, decision, received, frozen, freeze_time = {}, {}, 0, set(), {}
+    for r in rows:
+        kind = r["kind"]
+        if kind == "tx_sent":
+            sent[r["tx_id"]] = r
+        elif kind == "tx_decision" and r["tx_id"] not in decision:
+            decision[r["tx_id"]] = r
+        elif kind == "tx_received":
+            received += 1
+        elif kind == "freeze":
+            frozen.update(r["agents"])
+            if r.get("tx_id") and r["tx_id"] not in freeze_time:
+                freeze_time[r["tx_id"]] = r["t_end_ns"]
+
+    approved = rejected = held = 0
+    for tx, d in decision.items():
+        if tx in sent:
+            approved += d["decision"] == "approve"
+            rejected += d["decision"] == "reject"
+            held += d["decision"] == "hold"
+
+    agents, fraud = set(), set()
+    for s in sent.values():
+        agents.update((s["src"], s["dst"]))
+        if s.get("truth"):
+            fraud.update((s["src"], s["dst"]))
+    tp = fp = fn = tn = 0
+    for a in agents:
+        if a in fraud and a in frozen:
+            tp += 1
+        elif a in frozen:
+            fp += 1
+        elif a in fraud:
+            fn += 1
+        else:
+            tn += 1
+
+    rings = {}
+    for s in sent.values():  # dicts keep insertion order, so hops stay in send order
+        if s.get("truth") and s.get("ring_id"):
+            rings.setdefault(s["ring_id"], []).append(s)
+    ttd_tx, ttd_ns = [], []
+    for hops in rings.values():
+        for i, hop in enumerate(hops, start=1):
+            if hop["tx_id"] in freeze_time:
+                ttd_tx.append(i)
+                ttd_ns.append(freeze_time[hop["tx_id"]] - hops[0]["t_start_ns"])
+                break
+
+    child_time, samples = {}, {}
+    for r in rows:
+        if r.get("parent_id"):
+            child_time[r["parent_id"]] = child_time.get(r["parent_id"], 0) + r["t_end_ns"] - r["t_start_ns"]
+    for r in rows:
+        own = r["t_end_ns"] - r["t_start_ns"]
+        if own > 0:
+            samples.setdefault(r["component"], []).append(max(0, own - child_time.get(r["span_id"], 0)))
+    for tx, d in decision.items():
+        if tx in sent:
+            samples.setdefault("tx_end_to_end", []).append(d["t_end_ns"] - sent[tx]["t_start_ns"])
+
+    return {
+        "counts": {
+            "events": len(rows), "sent": len(sent), "received": received,
+            "decided": approved + rejected + held, "undecided": len(sent) - approved - rejected - held,
+            "approved": approved, "rejected": rejected, "held": held,
+            "labelled": sum(s.get("truth") is not None for s in sent.values()),
+            "frozen_agents": len(frozen),
+        },
+        "confusion": {
+            "tp": tp, "fp": fp, "fn": fn, "tn": tn,
+            "precision": wilson(tp, tp + fp), "recall": wilson(tp, tp + fn), "fpr": wilson(fp, fp + tn),
+        },
+        "ttd": {
+            "rings": len(rings), "detected": len(ttd_tx),
+            "tx_median": median(ttd_tx), "tx_max": max(ttd_tx, default=None),
+            "ns_median": median(ttd_ns), "ns_max": max(ttd_ns, default=None),
+        },
+        "latency_ns": {
+            name: {"n": len(xs), "p50": nearest_rank(xs, 50), "p95": nearest_rank(xs, 95), "p99": nearest_rank(xs, 99)}
+            for name, xs in sorted(samples.items())
+        },
+    }
+
+
+def deterministic(h):
+    return {
+        "counts": h["counts"], "confusion": h["confusion"],
+        "ttd": {k: v for k, v in h["ttd"].items() if not k.startswith("ns_")},
+        "latency_n": {name: row["n"] for name, row in h["latency_ns"].items()},
+    }
+
+
+def digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()[:16]
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit(__doc__)
+    results = [headline(load(p)) for p in sys.argv[1:]]
+    print(json.dumps(results[0], indent=2))
+    for path, h in zip(sys.argv[1:], results):
+        print(f"{path}  deterministic={digest(deterministic(h))}  full={digest(h)}")
+    if len(results) == 2:
+        same = deterministic(results[0]) == deterministic(results[1])
+        print("REPLAY OK: identical counts, confusion matrix and time-to-detect" if same else "REPLAY MISMATCH")
+        sys.exit(0 if same else 1)
