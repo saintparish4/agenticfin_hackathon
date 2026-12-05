@@ -3,6 +3,7 @@ pydantic
 streamlit
 plotly
 networkx
+pymongo>=4.6  # obs.from_mongo: runs kept in MongoDB, copied into runs/ for the dashboard
 pytest
 # The team package and its ML add-on, installed from this checkout.
 -e .[dev]
