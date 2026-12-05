@@ -67,3 +67,20 @@ def test_end_to_end_latency_runs_from_send_to_first_terminal_decision():
         ev("tx_decision", t=150, dur=400, tx_id="t1", decision="approve"),
     ]
     assert metrics.latency(events)["tx_end_to_end"]["p50"] == 450
+
+
+def test_dispute_matrix_sets_upheld_or_denied_against_the_claims_label_and_leaves_human_review_out():
+    def dispute(n, truth, word):
+        filed = ev("dispute_filed", "simulator", dispute_id=f"D-{n}", truth=truth)
+        return [filed] + ([ev("dispute_decision", "dispute", dispute_id=f"D-{n}", decision=word)] if word else [])
+
+    events = [e for args in (
+        (1, True, "refund_payment"), (2, True, "unfreeze_account"), (3, True, "reject_dispute"),  # 2 upheld, 1 denied
+        (4, False, "approve_dispute"), (5, False, "keep_frozen"),  # a false claim upheld, a false claim denied
+        (6, True, "human_review"), (7, True, None), (8, None, "approve_dispute"),  # none of these is in the matrix
+    ) for e in dispute(*args)]
+    h = metrics.headline(events)
+    assert h["disputes"] == {"decided": 7, "upheld": 4, "denied": 2, "human_review": 1, "labelled": 6, "undecided": 1}
+    m = h["confusion_disputes"]
+    assert (m["tp"], m["fp"], m["fn"], m["tn"]) == (2, 1, 1, 1)
+    assert (m["precision"][0], m["recall"][0], m["fpr"][0]) == (round(2 / 3, 6), round(2 / 3, 6), 0.5)

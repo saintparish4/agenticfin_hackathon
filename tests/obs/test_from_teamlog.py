@@ -258,6 +258,15 @@ def dispute_rows():
     ]
 
 
+def test_each_dispute_is_scored_against_the_simulators_label_and_both_recomputes_agree(tmp_path):
+    path, events = write(tmp_path, convert(dispute_rows(), True, new_state())[0])
+    h = metrics.headline(events)
+    assert h["disputes"] == {"decided": 3, "upheld": 1, "denied": 2, "human_review": 0, "labelled": 3, "undecided": 1}
+    assert [h["confusion_disputes"][k] for k in ("tp", "fp", "fn", "tn")] == [1, 0, 1, 1]  # D-1, none, D-4, D-2
+    assert verify.headline(verify.load(path)) == h
+    assert not [c.name for c in invariants.check_all(events) if c.ok is False]
+
+
 def test_a_qwen_call_becomes_the_model_exchange_and_the_validation_that_judged_it(tmp_path):
     _, events = write(tmp_path, convert(dispute_rows(), True, new_state())[0])
     calls = [e for e in events if e.kind == "llm_call"]
