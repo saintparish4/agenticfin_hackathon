@@ -48,8 +48,12 @@ class OpenRouterPolicy:
                  max_tokens: int = 2500) -> None:
         from openai import AsyncOpenAI
 
-        self.model = model
-        self.client = AsyncOpenAI(base_url=OPENROUTER_URL, api_key=api_key, timeout=timeout_s, max_retries=2,
+        # A key that is not an OpenRouter key ("sk-or-...") is sent to OpenAI directly: same
+        # SDK, default endpoint, and the model id without OpenRouter's "openai/" prefix.
+        self.direct = not api_key.startswith("sk-or-")
+        self.model = model.removeprefix("openai/") if self.direct else model
+        self.client = AsyncOpenAI(base_url=None if self.direct else OPENROUTER_URL, api_key=api_key,
+                                  timeout=timeout_s, max_retries=2,
                                   default_headers={"X-Title": "agentcircuit-town-sim"})
         self.sem = asyncio.Semaphore(concurrency)
         self.temperature = temperature
@@ -68,15 +72,24 @@ class OpenRouterPolicy:
         return {"type": "json_object"}
 
     async def _complete(self, messages: list[dict[str, str]]) -> Any:
-        kwargs: dict[str, Any] = {"model": self.model, "messages": messages, "max_tokens": self.max_tokens,
+        kwargs: dict[str, Any] = {"model": self.model, "messages": messages,
                                   "response_format": self._response_format()}
-        if self.temperature is not None:
-            kwargs["temperature"] = self.temperature
-        extra: dict[str, Any] = {"usage": {"include": True}}
-        if self.reasoning_effort:
-            extra["reasoning"] = {"effort": self.reasoning_effort}
+        if self.direct:  # OpenAI's own names for the same settings; it reports no cost
+            kwargs["max_completion_tokens"] = self.max_tokens
+            if self.reasoning_effort:
+                kwargs["reasoning_effort"] = self.reasoning_effort
+            elif self.temperature is not None:
+                kwargs["temperature"] = self.temperature
+        else:
+            kwargs["max_tokens"] = self.max_tokens
+            if self.temperature is not None:
+                kwargs["temperature"] = self.temperature
+            extra: dict[str, Any] = {"usage": {"include": True}}
+            if self.reasoning_effort:
+                extra["reasoning"] = {"effort": self.reasoning_effort}
+            kwargs["extra_body"] = extra
         async with self.sem:
-            resp = await self.client.chat.completions.create(**kwargs, extra_body=extra)
+            resp = await self.client.chat.completions.create(**kwargs)
         self.usage["calls"] += 1
         u = resp.usage
         if u is not None:

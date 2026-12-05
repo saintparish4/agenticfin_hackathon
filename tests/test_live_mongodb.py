@@ -32,11 +32,12 @@ def repo():
         pytest.skip("MONGODB_TEST_DATABASE is not set")
     if test_db == os.environ.get("MONGODB_DATABASE"):
         pytest.fail("MONGODB_TEST_DATABASE must differ from MONGODB_DATABASE")
-    os.environ["MONGODB_DATABASE"] = test_db
     from agentcircuit.shared.database import create_repository
 
-    repository = create_repository("mongodb")
-    yield repository
+    with pytest.MonkeyPatch.context() as mp:  # module scope: restore the env afterwards
+        mp.setenv("MONGODB_DATABASE", test_db)
+        repository = create_repository("mongodb")
+        yield repository
     repository._client.close()
 
 

@@ -35,11 +35,11 @@ NOW = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture
-def repo():
+def repo(monkeypatch):
     test_db = os.environ.get("MONGODB_TEST_DATABASE")
     if not test_db or test_db == os.environ.get("MONGODB_DATABASE"):
         pytest.fail("MONGODB_TEST_DATABASE must be set and differ from MONGODB_DATABASE")
-    os.environ["MONGODB_DATABASE"] = test_db
+    monkeypatch.setenv("MONGODB_DATABASE", test_db)
     repository = create_repository("mongodb")
     yield repository
     repository._client.close()
@@ -108,4 +108,62 @@ def test_held_payment_investigated_live(repo, run_id):
         assert decisions and decisions[-1]["rule_ids"] == ["AML-002"]
     else:
         assert payment["status"] == "HELD"
-    assert result.status in ("COMPLETE", "INCOMPLETE")
+    # The prompt lists the policy catalog, so a working model must produce a
+    # report that passes validation.
+    assert result.status == "COMPLETE"
+    with repo.read(run_id) as uow:
+        assert uow.get("investigations", held.investigation_id)["validation_errors"] == []
+
+
+def test_two_pattern_hold_rejected_live(repo, run_id):
+    """Cycle a->b->c->a plus a flagged c->a relationship: two internal patterns.
+
+    This depends on the model citing both detector patterns correctly. The
+    rejection itself is still decided by deterministic re-assessment.
+    """
+    from datetime import timedelta
+
+    now = [NOW]
+    clock = lambda: now[0]  # noqa: E731
+    svc = RiskPaymentService(repo, clock=clock)
+    admin = Caller("admin", run_id, frozenset({Role.ADMIN}))
+    for a in ("a", "b", "c"):
+        svc.open_account(Account(run_id=run_id, account_id=a, agent_id=a, currency="USD",
+                                 balance_cents=1_000_000), caller=admin)
+
+    def pay(sender, receiver, key):
+        req = PaymentRequest(run_id=run_id, idempotency_key=key, sender_account_id=sender,
+                             receiver_account_id=receiver, amount_cents=50_000, currency="USD",
+                             requested_at=now[0])
+        return svc.process_transaction(req, caller=Caller(f"agent-{sender}", run_id, frozenset({Role.AGENT}),
+                                                          frozenset({sender})))
+
+    assert pay("a", "b", "k1").decision.value == "APPROVED"
+    now[0] += timedelta(hours=3)
+    assert pay("b", "c", "k2").decision.value == "APPROVED"
+    now[0] += timedelta(hours=3)
+    svc.flag_relationship(run_id=run_id, sender="c", receiver="a", reason="prior case", caller=admin)
+    held = pay("c", "a", "k3")
+    assert held.decision.value == "HELD"
+    assert set(held.reason_codes) == {"CYCLE_DETECTED", "FLAGGED_RELATIONSHIP"}
+
+    with repo.read(run_id) as uow:
+        before = {a: uow.get("accounts", a)["balance_cents"] for a in ("a", "b", "c")}
+    investigator = Investigator(
+        repository=repo, model=LiteLLMProvider(os.environ["LLM_MODEL"], max_tokens=800),
+        registry=ToolRegistry.load(), checkpointer=create_checkpointer("memory"),
+        budget=Budget(max_model_calls=6, max_tool_calls=8), clock=clock,
+    )
+    result = process_one(repository=repo, investigator=investigator, run_id=run_id,
+                         worker_id="live-w2", clock=clock)
+
+    with repo.read(run_id) as uow:
+        after = {a: uow.get("accounts", a)["balance_cents"] for a in ("a", "b", "c")}
+        payment = uow.get("payment_requests", held.payment_id)
+        inv = uow.get("investigations", held.investigation_id)
+        decision = uow.get("decisions", held.payment_id)
+    assert after == before  # rejection moves no money
+    assert result.status == "COMPLETE" and inv["validation_errors"] == []
+    assert result.action == "REJECT" and payment["status"] == "REJECTED"
+    assert decision["rule_ids"] == ["AML-002"]
+    assert sorted(inv["enforcement"]["verified_patterns"]) == ["cycle", "flagged_relationship"]

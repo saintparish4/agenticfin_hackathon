@@ -25,7 +25,7 @@ with an `investigation_id`.
 | 5 | Ledger: final policy revalidation, debit, credit, transfer and decision in one unit of work. No external calls | `ledger.py` |
 | 6 | Run-isolated repository (memory for dev; MongoDB replica set/Atlas with a per-run write fence; no fallback) | `shared/repository.py`, `shared/database.py` |
 | 7 | Hold queue with leases; expired lease leads to read-only replay; a lost lease cannot finalize | `hold_queue.py`, `worker.py`, `scripts/worker.py` |
-| 8 | LangGraph investigator: model/tool loop, step/call/token/time budgets, one bounded correction, checkpoint per node | `workflow.py`, `investigation.py` |
+| 8 | Selectable LangGraph or DSPy ReAct investigator; both accept unverified user context, use scoped tools, and share deterministic enforcement | `workflow.py`, `dspy_investigator.py`, `investigation.py` |
 | 9 | Read-only, schema-validated, run-scoped tools. Config from `tools.toml`, implementations in `FUNCTIONS` | `tools/` |
 | 10 | LiteLLM live transport; explicit offline mock | `shared/model_provider.py` |
 | 11 | Code mode: Pyodide in Deno, opt-in, tool bridge, fails closed | `integrations/sandbox.py` |
@@ -86,7 +86,7 @@ uv venv .venv && uv pip install --python .venv/bin/python -e '.[dev]' -e package
 |------|--------|
 | Gateway, policy, detectors, ledger, hold queue, investigator (mock model), review/recovery | Covered by local tests (in-memory backend) |
 | Code mode (Deno 2.6.7 + Pyodide 0.29.4) | Exercised locally: bridge calls, schema rejection and blocked network |
-| MongoDB backend / MongoDBSaver | **Not exercised.** Written against the pymongo API; only the standalone refusal is tested with a fake client |
-| LiteLLM live models | Not exercised in this change. Team report: live DeepSeek was verified in single runs only. Qwen is unverified live |
+| MongoDB backend | Live tests pass against a test database (`tests/test_live_mongodb.py`, `AGENTCIRCUIT_LIVE_MONGODB=1`). MongoDBSaver resume with a real model is not exercised |
+| Live investigation (LiteLLM + MongoDB) | `tests/test_live_investigation.py` passes with the `.env` model: a single-pattern hold stays HELD with a valid report, and a cycle + flagged-relationship hold is rejected under AML-002. Single runs only; model output can vary |
 | Nimble | Unverified live. The endpoint URL is configuration (`NIMBLE_API_URL`) |
 | ML weights | Synthetic-trained (`python -m agentcircuit_ml.train`, seed 7). Not validated on real data |
